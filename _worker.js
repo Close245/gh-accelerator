@@ -86,10 +86,10 @@ function getDefaultRateLimit(env) {
 
 function getClientIp(request) {
 	const cfIp = request.headers.get('CF-Connecting-IP');
-	if (cfIp && cfIp.trim()) return cfIp.trim();
+	if (cfIp && cfIp.trim()) return cfIp.trim().toLowerCase();
 	const xff = request.headers.get('X-Forwarded-For');
 	if (xff) {
-		const first = xff.split(',')[0].trim();
+		const first = xff.split(',')[0].trim().toLowerCase();
 		if (first) return first;
 	}
 	return 'unknown';
@@ -409,17 +409,31 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 			let rec = memIpLogs.get(ip);
 			const kvRec = await env.KV.get(kvKey, 'json');
 			if (kvRec && typeof kvRec === 'object') {
-				if (!rec || kvRec.status !== rec.status || kvRec.last_seen > rec.last_seen) {
+				if (!rec) {
 					rec = { ...kvRec };
-				} else if (kvRec.window_start === rec.window_start) {
-					rec.window_count = Math.max(rec.window_count, kvRec.window_count || 0);
-					rec.total_requests = Math.max(rec.total_requests, kvRec.total_requests || 0);
+				} else {
+					const kvStatusTs = Number(kvRec.status_updated_at || 0);
+					const memStatusTs = Number(rec.status_updated_at || 0);
+					if (kvStatusTs > memStatusTs) {
+						rec.status = kvRec.status;
+						rec.status_updated_at = kvStatusTs;
+						if (kvRec.note) rec.note = kvRec.note;
+					}
+					if (kvRec.window_start > rec.window_start) {
+						rec.window_start = kvRec.window_start;
+						rec.window_count = kvRec.window_count || 0;
+					} else if (kvRec.window_start === rec.window_start) {
+						rec.window_count = Math.max(rec.window_count || 0, kvRec.window_count || 0);
+					}
+					rec.total_requests = Math.max(rec.total_requests || 0, kvRec.total_requests || 0);
+					rec.blocked_requests = Math.max(rec.blocked_requests || 0, kvRec.blocked_requests || 0);
+					rec.last_seen = Math.max(rec.last_seen || 0, kvRec.last_seen || 0);
 				}
 			}
 			if (!rec) {
 				rec = {
 					ip, country, total_requests: 0, blocked_requests: 0,
-					window_start: now, window_count: 0, status: 'normal',
+					window_start: now, window_count: 0, status: 'normal', status_updated_at: 0,
 					note: '', last_path: shortPath, last_seen: now, first_seen: now,
 				};
 			}
@@ -775,7 +789,9 @@ async function listAllIps(env, query = '', statusFilter = 'all') {
 		}
 		for (const [ip, r] of memIpLogs.entries()) {
 			const existing = byIp.get(ip);
-			if (!existing || r.last_seen > existing.last_seen) byIp.set(ip, r);
+			if (!existing || (r.status_updated_at || 0) > (existing.status_updated_at || 0) || r.last_seen > existing.last_seen) {
+				byIp.set(ip, r);
+			}
 		}
 		items = Array.from(byIp.values()).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0));
 	} else {
@@ -831,11 +847,12 @@ async function applyIpAction(env, { action, ip, note }) {
 		return { ok: true };
 	}
 
-	const cleanIp = String(ip || '').trim();
+	const cleanIp = String(ip || '').trim().toLowerCase();
 	if (!cleanIp || cleanIp.length > 64) {
 		return { ok: false, error: 'Invalid IP address' };
 	}
 	const cleanNote = String(note || '').slice(0, 120);
+	const statusTs = Date.now();
 
 	if (action === 'delete') {
 		memIpLogs.delete(cleanIp);
@@ -876,28 +893,34 @@ async function applyIpAction(env, { action, ip, note }) {
 
 	const existingMem = memIpLogs.get(cleanIp) || {
 		ip: cleanIp, country: '', total_requests: 0, blocked_requests: 0,
-		window_start: now, window_count: 0, status: newStatus,
+		window_start: now, window_count: 0, status: newStatus, status_updated_at: statusTs,
 		note: cleanNote, last_path: '', last_seen: now, first_seen: now,
 	};
 	existingMem.status = newStatus;
+	existingMem.status_updated_at = statusTs;
 	if (cleanNote) existingMem.note = cleanNote;
 	memIpLogs.set(cleanIp, existingMem);
 
-	if (env && env.D1) {
-		await ensureD1Tables(env.D1);
-		await env.D1.prepare(`
-			INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, note, last_path, last_seen, first_seen)
-			VALUES (?, '', 0, 0, ?, 0, ?, ?, '', ?, ?)
-			ON CONFLICT(ip) DO UPDATE SET
-				status = excluded.status,
-				note = CASE WHEN excluded.note != '' THEN excluded.note ELSE ip_logs.note END
-		`).bind(cleanIp, now, newStatus, cleanNote, now, now).run();
-	}
-	if (env && env.KV) {
-		const rec = (await env.KV.get(KV_RL_PREFIX + cleanIp, 'json').catch(() => null)) || existingMem;
-		rec.status = newStatus;
-		if (cleanNote) rec.note = cleanNote;
-		await env.KV.put(KV_RL_PREFIX + cleanIp, JSON.stringify(rec));
+	try {
+		if (env && env.D1) {
+			await ensureD1Tables(env.D1);
+			await env.D1.prepare(`
+				INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, note, last_path, last_seen, first_seen)
+				VALUES (?, '', 0, 0, ?, 0, ?, ?, '', ?, ?)
+				ON CONFLICT(ip) DO UPDATE SET
+					status = excluded.status,
+					note = CASE WHEN excluded.note != '' THEN excluded.note ELSE ip_logs.note END
+			`).bind(cleanIp, now, newStatus, cleanNote, now, now).run();
+		}
+		if (env && env.KV) {
+			const rec = (await env.KV.get(KV_RL_PREFIX + cleanIp, 'json').catch(() => null)) || existingMem;
+			rec.status = newStatus;
+			rec.status_updated_at = statusTs;
+			if (cleanNote) rec.note = cleanNote;
+			await env.KV.put(KV_RL_PREFIX + cleanIp, JSON.stringify(rec));
+		}
+	} catch (e) {
+		return { ok: false, error: String((e && e.message) || e) };
 	}
 	return { ok: true };
 }
@@ -1158,6 +1181,7 @@ async function handleAdmin(request, url, env) {
 		const caches = await listCacheEntries(env, 'auto', '');
 		return jsonResponse({
 			ok: true,
+			yourIp: getClientIp(request),
 			bindings: { kv: !!(env && env.KV), r2: !!(env && env.R2), d1: !!(env && env.D1) },
 			storageMode: (env && env.D1) ? 'D1' : ((env && env.KV) ? 'KV' : 'Memory'),
 			cacheTtl: getCacheTtl(env),
@@ -1941,6 +1965,7 @@ tr:hover td { background: var(--surface-subtle); }
 			<div class="pills" id="binding-pills"></div>
 		</div>
 		<div class="nav-right">
+			<span class="pill mono" id="your-ip-pill" title="当前访问 IP"></span>
 			<button class="btn btn-sm" id="refresh-btn">刷新</button>
 			<button class="btn btn-sm" id="theme-btn">主题</button>
 			<button class="btn btn-sm" id="logout-btn">退出</button>
@@ -1949,7 +1974,7 @@ tr:hover td { background: var(--surface-subtle); }
 </header>
 
 <main class="wrap">
-	<div class="notice" id="mem-notice">当前未绑定 D1 或 KV，IP 记录与限流仅在单边缘节点内存中临时生效。</div>
+	<div class="notice" id="mem-notice">当前未绑定 D1 或 KV，封禁与限流仅在单边缘节点内存中临时生效，无法跨节点同步；请绑定 D1 数据库以实现全局实时封禁。</div>
 
 	<section class="stats">
 		<div class="stat"><div class="stat-label">累计代理请求</div><div class="stat-val mono" id="st-req">-</div></div>
@@ -2118,6 +2143,7 @@ tr:hover td { background: var(--surface-subtle); }
 			$('cfg-limit').value = d.rateLimit;
 			$('cfg-window').value = d.rateWindow;
 			$('mem-notice').style.display = d.storageMode === 'Memory' ? 'block' : 'none';
+			$('your-ip-pill').textContent = d.yourIp ? ('IP: ' + d.yourIp) : '';
 			$('binding-pills').innerHTML =
 				'<span class="pill' + (d.bindings.d1 ? ' on' : '') + '">D1</span>' +
 				'<span class="pill' + (d.bindings.kv ? ' on' : '') + '">KV</span>' +
@@ -2393,13 +2419,7 @@ export default {
 			return handleAdmin(request, url, safeEnv);
 		}
 
-		// Public routes
-		if (pathname === '/' || pathname === '/index.html') {
-			return new Response(renderHomePage(url.host), {
-				status: 200,
-				headers: { 'Content-Type': 'text/html;charset=utf-8', 'Cache-Control': 'no-store' },
-			});
-		}
+		// Lightweight static routes (not rate-limited)
 		if (pathname === '/favicon.ico') {
 			const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#18181b"/><path d="M10 16h12M17 11l5 5-5 5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 			return new Response(svg, { status: 200, headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' } });
@@ -2411,12 +2431,7 @@ export default {
 			return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain;charset=utf-8', 'Cache-Control': 'no-store' } });
 		}
 
-		// Proxy routes
-		if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
-			return renderErrorPage(405, 'Method Not Allowed', 'Only GET, HEAD, and POST requests are supported.', '', request);
-		}
-
-		// IP recording & rate limiting (CF-Connecting-IP, default 20 req / min)
+		// IP recording, ban enforcement, and rate limiting (CF-Connecting-IP, default 20 req / min)
 		const rateInfo = await checkAndRecordIp(request, safeEnv, safeCtx, pathname + url.search);
 		if (!rateInfo.allowed) {
 			if (rateInfo.status === 403) {
@@ -2435,6 +2450,19 @@ export default {
 					'X-RateLimit-Remaining': '0',
 				}
 			);
+		}
+
+		// Public homepage
+		if (pathname === '/' || pathname === '/index.html') {
+			return new Response(renderHomePage(url.host), {
+				status: 200,
+				headers: { 'Content-Type': 'text/html;charset=utf-8', 'Cache-Control': 'no-store' },
+			});
+		}
+
+		// Proxy routes
+		if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
+			return renderErrorPage(405, 'Method Not Allowed', 'Only GET, HEAD, and POST requests are supported.', '', request);
 		}
 
 		const targetUrlStr = resolveTargetUrl(pathname.slice(1), url.search);
