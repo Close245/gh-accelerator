@@ -77,6 +77,31 @@ npx wrangler pages deploy . --project-name gh-accelerator
 | **CACHE_TTL** | 环境变量 | ❌ | `3600` | 存储缓存时长（秒），默认 `3600`，填 `0` 关闭存储缓存 |
 | **ADMIN_PASSWORD** | 环境变量（建议加密） | ❌ | `your-strong-password` | 后台管理 `/admin` 登录密码（未配置时后台不可访问，亦兼容 `ADMIN_TOKEN`） |
 | **RATE_LIMIT** | 环境变量 | ❌ | `20` | 单 IP 每分钟最大代理请求数，默认 `20`，填 `0` 关闭限流（可在后台动态调整） |
+| **GD_CLIENT_ID** | 环境变量 | ❌ | `xxx.apps.googleusercontent.com` | Google Drive OAuth2 Client ID（支持个人免费盘与 Google One Pro） |
+| **GD_CLIENT_SECRET** | 环境变量（建议加密） | ❌ | `GOCSPX-xxx` | Google Drive OAuth2 Client Secret |
+| **GD_REFRESH_TOKEN** | 环境变量（建议加密） | ❌ | `1//04xxx` | Google Drive OAuth2 Refresh Token（建议 scope 为 `https://www.googleapis.com/auth/drive.file`） |
+| **GD_FOLDER_ID** | 环境变量 | ❌ | `1AbCdEfGh...` | 指定 Google Drive 缓存文件夹 ID（URL 中 `/folders/` 后面的部分，可选但强烈建议） |
+| **GD_MAX_MB** | 环境变量 | ❌ | `100` | 单文件写入 Google Drive 的大小上限（MB），默认 `100`，填 `0` 不限 |
+
+> [!NOTE]
+> **Google Drive 安全隔离**：Worker 上传的所有缓存文件均带有 `appProperties.gh_acc = '1'` 标记，后台列表、过期清理与一键清空**只会**操作本加速站创建的缓存文件，绝不会触碰你 Google One Pro 云盘中的任何个人文件。
+
+### ☁️ Google One Pro / Google Drive 绑定简明步骤
+
+<details>
+<summary><code><strong>「 获取 Google Drive OAuth2 Refresh Token 教程 」</strong></code></summary>
+
+1. 打开 [Google Cloud Console](https://console.cloud.google.com/)，新建项目并在 **API 和服务 → 库** 中启用 **Google Drive API**。
+2. 在 **OAuth 同意屏幕** 选择 `外部`（External），测试用户添加你自己的 Google 账号邮箱；如需长期不失效，可将发布状态切为 `生产中`。
+3. 在 **凭据 → 创建凭据 → OAuth 客户端 ID**，类型选 **Web 应用**，已获授权的重定向 URI 填入：`https://developers.google.com/oauthplayground`。记下 `Client ID` 和 `Client Secret`。
+4. 打开 [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/)：
+   - 点击右上角齿轮 ⚙️ → 勾选 **Use your own OAuth credentials** → 填入刚才的 `Client ID` 和 `Client Secret`。
+   - 左侧选中 `Drive API v3` → `https://www.googleapis.com/auth/drive.file` → 点击 **Authorize APIs** 并登录你的 Google One Pro 账号授权。
+   - 点击 **Exchange authorization code for tokens**，复制得到的 `Refresh token`。
+5. 在 Google Drive 新建一个专用目录（如 `gh-cache`），打开该目录，复制浏览器地址栏 `/folders/` 后的 ID 作为 `GD_FOLDER_ID`。
+6. 将 `GD_CLIENT_ID`、`GD_CLIENT_SECRET`、`GD_REFRESH_TOKEN`、`GD_FOLDER_ID` 填入 Cloudflare Pages 环境变量后重新部署，在 `/admin` 侧边栏看到 `GD` 亮绿即生效。
+
+</details>
 
 绑定位置：Pages 项目 → `设置` → `Functions` → KV 命名空间绑定 / R2 存储桶绑定 / D1 数据库绑定 / 环境变量。
 

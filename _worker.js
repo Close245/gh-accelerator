@@ -46,18 +46,22 @@ const ADMIN_SESSION_TTL = 86400;
 const KV_RL_PREFIX = 'rl:';
 const KV_RULE_PREFIX = 'rule:';
 const KV_LOG_PREFIX = 'log:';
+const KV_GDID_PREFIX = 'gdid:';
 const KV_CFG_KEY = 'cfg:settings';
+const KV_GD_TOKEN_KEY = 'cfg:gd_token';
 const R2_SYS_PREFIX = '_sys/';
 const R2_RULES_KEY = '_sys/rules.json';
 const MEM_IP_CAP = 5000;
 const MEM_LOG_CAP = 300;
 const KV_LOG_TTL = 86400;
+const DEFAULT_GD_MAX_MB = 100;
 
 // Per-isolate memory state (fast cache / fallback)
 const memIpLogs = new Map();
 const memIpRules = new Map();
 const memAccessLogs = [];
 const memSettings = { rateLimit: null, rateWindow: null };
+const memGdToken = { token: '', exp: 0 };
 let d1Initialized = false;
 
 // ---------- Core Utilities ----------
@@ -66,7 +70,9 @@ function isInternalKvKey(name) {
 	return name.startsWith(KV_RL_PREFIX) ||
 		name.startsWith(KV_RULE_PREFIX) ||
 		name.startsWith(KV_LOG_PREFIX) ||
-		name === KV_CFG_KEY;
+		name.startsWith(KV_GDID_PREFIX) ||
+		name === KV_CFG_KEY ||
+		name === KV_GD_TOKEN_KEY;
 }
 
 function isAllowedHost(hostname) {
@@ -269,6 +275,7 @@ async function ensureD1Tables(d1) {
 			url_key TEXT PRIMARY KEY,
 			url TEXT DEFAULT '',
 			storage TEXT NOT NULL,
+			ext_id TEXT DEFAULT '',
 			content_type TEXT,
 			etag TEXT,
 			size INTEGER,
@@ -276,6 +283,7 @@ async function ensureD1Tables(d1) {
 			ttl INTEGER NOT NULL
 		)`).run();
 		try { await d1.prepare(`ALTER TABLE gh_cache ADD COLUMN url TEXT DEFAULT ''`).run(); } catch {}
+		try { await d1.prepare(`ALTER TABLE gh_cache ADD COLUMN ext_id TEXT DEFAULT ''`).run(); } catch {}
 
 		await d1.prepare(`CREATE TABLE IF NOT EXISTS ip_logs (
 			ip TEXT PRIMARY KEY,
@@ -782,7 +790,198 @@ async function clearAccessLogs(env) {
 	}
 }
 
-// ---------- Persistent Storage Cache (KV / R2 / D1) ----------
+// ---------- Google Drive OAuth2 Storage (Google One Pro / Personal Drive) ----------
+
+function isGDriveConfigured(env) {
+	return Boolean(env && env.GD_CLIENT_ID && env.GD_CLIENT_SECRET && env.GD_REFRESH_TOKEN);
+}
+
+function getGDriveMaxBytes(env) {
+	const raw = env && env.GD_MAX_MB;
+	if (raw === undefined || raw === null || raw === '') return DEFAULT_GD_MAX_MB * 1024 * 1024;
+	const n = Number(raw);
+	if (!isFinite(n) || n < 0) return DEFAULT_GD_MAX_MB * 1024 * 1024;
+	if (n === 0) return 0; // unlimited
+	return Math.floor(n * 1024 * 1024);
+}
+
+function gdEscapeQuery(s) {
+	return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function gdQueryBase(env) {
+	const folderId = String((env && env.GD_FOLDER_ID) || '').trim();
+	const base = "trashed = false and appProperties has { key='gh_acc' and value='1' }";
+	return folderId ? `${base} and '${gdEscapeQuery(folderId)}' in parents` : base;
+}
+
+async function gdGetAccessToken(env) {
+	if (!isGDriveConfigured(env)) return null;
+	const now = Math.floor(Date.now() / 1000);
+	if (memGdToken.token && memGdToken.exp > now + 60) return memGdToken.token;
+
+	if (env.KV) {
+		try {
+			const cached = await env.KV.get(KV_GD_TOKEN_KEY, 'json');
+			if (cached && cached.token && cached.exp > now + 60) {
+				memGdToken.token = cached.token;
+				memGdToken.exp = cached.exp;
+				return cached.token;
+			}
+		} catch {}
+	}
+
+	const form = new URLSearchParams({
+		client_id: String(env.GD_CLIENT_ID).trim(),
+		client_secret: String(env.GD_CLIENT_SECRET).trim(),
+		refresh_token: String(env.GD_REFRESH_TOKEN).trim(),
+		grant_type: 'refresh_token',
+	});
+	const resp = await fetch('https://oauth2.googleapis.com/token', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+		body: form.toString(),
+	});
+	if (!resp.ok) return null;
+	const data = await resp.json();
+	if (!data || !data.access_token) return null;
+
+	const expiresIn = Number(data.expires_in || 3600);
+	const exp = now + expiresIn;
+	memGdToken.token = data.access_token;
+	memGdToken.exp = exp;
+	if (env.KV) {
+		await env.KV.put(KV_GD_TOKEN_KEY, JSON.stringify({ token: data.access_token, exp }), {
+			expirationTtl: Math.max(60, expiresIn - 120),
+		}).catch(() => {});
+	}
+	return data.access_token;
+}
+
+async function gdFindFile(env, cacheKey) {
+	const token = await gdGetAccessToken(env);
+	if (!token) return null;
+	const q = `name = '${gdEscapeQuery(cacheKey)}' and ${gdQueryBase(env)}`;
+	const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,size,mimeType,description,appProperties,createdTime)&orderBy=createdTime%20desc&pageSize=1`;
+	const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+	if (!resp.ok) return null;
+	const data = await resp.json();
+	return (data && data.files && data.files[0]) || null;
+}
+
+async function gdDownloadStream(env, fileId) {
+	const token = await gdGetAccessToken(env);
+	if (!token) return null;
+	const resp = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
+		headers: { Authorization: 'Bearer ' + token },
+	});
+	return resp.ok ? resp : null;
+}
+
+async function gdDeleteFile(env, fileId) {
+	const token = await gdGetAccessToken(env);
+	if (!token || !fileId) return false;
+	const resp = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+		method: 'DELETE',
+		headers: { Authorization: 'Bearer ' + token },
+	});
+	return resp.ok || resp.status === 404;
+}
+
+async function gdDeleteByKey(env, cacheKey) {
+	let fileId = null;
+	if (env && env.KV) {
+		const idx = await env.KV.get(KV_GDID_PREFIX + cacheKey, 'json').catch(() => null);
+		if (idx && idx.id) fileId = idx.id;
+		await env.KV.delete(KV_GDID_PREFIX + cacheKey).catch(() => {});
+	}
+	if (!fileId && env && env.D1) {
+		await ensureD1Tables(env.D1);
+		const row = await env.D1.prepare("SELECT ext_id FROM gh_cache WHERE url_key = ? AND storage = 'GDRIVE'").bind(cacheKey).first().catch(() => null);
+		if (row && row.ext_id) fileId = row.ext_id;
+	}
+	if (!fileId) {
+		const found = await gdFindFile(env, cacheKey).catch(() => null);
+		if (found && found.id) fileId = found.id;
+	}
+	if (fileId) return gdDeleteFile(env, fileId);
+	return false;
+}
+
+async function gdListFiles(env, pageSize = 200) {
+	const token = await gdGetAccessToken(env);
+	if (!token) return [];
+	const q = gdQueryBase(env);
+	const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,size,mimeType,description,appProperties,createdTime)&orderBy=createdTime%20desc&pageSize=${Math.min(pageSize, 500)}`;
+	const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+	if (!resp.ok) return [];
+	const data = await resp.json();
+	return (data && data.files) || [];
+}
+
+async function gdUploadStream(env, cacheKey, targetUrl, bodyStream, contentType, contentLength, etag, now, ttl) {
+	const token = await gdGetAccessToken(env);
+	if (!token) return null;
+
+	const folderId = String((env && env.GD_FOLDER_ID) || '').trim();
+	const meta = {
+		name: cacheKey,
+		description: String(targetUrl || '').slice(0, 4096),
+		...(folderId ? { parents: [folderId] } : {}),
+		appProperties: {
+			gh_acc: '1',
+			ct: String(contentType || 'application/octet-stream').slice(0, 90),
+			etag: String(etag || '').slice(0, 90),
+			stored_at: String(now),
+			ttl: String(ttl),
+			size: String(contentLength || 0),
+		},
+	};
+
+	const initHeaders = {
+		Authorization: 'Bearer ' + token,
+		'Content-Type': 'application/json; charset=UTF-8',
+		'X-Upload-Content-Type': contentType || 'application/octet-stream',
+	};
+	if (contentLength > 0) initHeaders['X-Upload-Content-Length'] = String(contentLength);
+
+	const initResp = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size', {
+		method: 'POST',
+		headers: initHeaders,
+		body: JSON.stringify(meta),
+	});
+	if (!initResp.ok) return null;
+	const uploadUrl = initResp.headers.get('location');
+	if (!uploadUrl) return null;
+
+	const putHeaders = { 'Content-Type': contentType || 'application/octet-stream' };
+	if (contentLength > 0) putHeaders['Content-Length'] = String(contentLength);
+
+	const putResp = await fetch(uploadUrl, {
+		method: 'PUT',
+		headers: putHeaders,
+		body: bodyStream,
+		duplex: 'half',
+	});
+	if (!putResp.ok) return null;
+	const uploaded = await putResp.json().catch(() => null);
+	if (!uploaded || !uploaded.id) return null;
+
+	if (env.KV) {
+		await env.KV.put(KV_GDID_PREFIX + cacheKey, JSON.stringify({
+			id: uploaded.id,
+			url: targetUrl,
+			contentType,
+			etag,
+			size: Number(uploaded.size || contentLength || 0),
+			stored_at: now,
+			ttl,
+		}), { expirationTtl: ttl }).catch(() => {});
+	}
+	return uploaded;
+}
+
+// ---------- Persistent Storage Cache (KV / R2 / Google Drive / D1) ----------
 
 function buildCacheHitHeaders(contentType, etag, source) {
 	const h = new Headers();
@@ -796,13 +995,14 @@ function buildCacheHitHeaders(contentType, etag, source) {
 }
 
 async function readCache(env, cacheKey, ttl) {
-	if (!env || (!env.KV && !env.R2)) return null;
+	const hasGd = isGDriveConfigured(env);
+	if (!env || (!env.KV && !env.R2 && !hasGd)) return null;
 	const now = Math.floor(Date.now() / 1000);
 	try {
 		if (env.D1) {
 			await ensureD1Tables(env.D1);
 			const row = await env.D1.prepare(
-				'SELECT storage, content_type, etag, size, stored_at, ttl FROM gh_cache WHERE url_key = ?'
+				'SELECT storage, ext_id, content_type, etag, size, stored_at, ttl FROM gh_cache WHERE url_key = ?'
 			).bind(cacheKey).first();
 			if (row && row.stored_at + row.ttl >= now) {
 				if (row.storage === 'KV' && env.KV) {
@@ -814,6 +1014,13 @@ async function readCache(env, cacheKey, ttl) {
 						const h = buildCacheHitHeaders(row.content_type || (obj.httpMetadata && obj.httpMetadata.contentType), row.etag, 'HIT-R2');
 						h.set('Content-Length', String(obj.size));
 						return new Response(obj.body, { status: 200, headers: h });
+					}
+				} else if (row.storage === 'GDRIVE' && hasGd && row.ext_id) {
+					const dl = await gdDownloadStream(env, row.ext_id);
+					if (dl && dl.body) {
+						const h = buildCacheHitHeaders(row.content_type, row.etag, 'HIT-GDRIVE');
+						if (row.size) h.set('Content-Length', String(row.size));
+						return new Response(dl.body, { status: 200, headers: h });
 					}
 				}
 			}
@@ -834,6 +1041,32 @@ async function readCache(env, cacheKey, ttl) {
 				}
 			}
 		}
+		if (hasGd) {
+			let gdMeta = null;
+			if (env.KV) gdMeta = await env.KV.get(KV_GDID_PREFIX + cacheKey, 'json').catch(() => null);
+			if (!gdMeta) {
+				const f = await gdFindFile(env, cacheKey);
+				if (f && f.id) {
+					const ap = f.appProperties || {};
+					gdMeta = {
+						id: f.id,
+						contentType: ap.ct || f.mimeType,
+						etag: ap.etag || '',
+						size: Number(f.size || ap.size || 0),
+						stored_at: Number(ap.stored_at || Math.floor(new Date(f.createdTime).getTime() / 1000) || 0),
+						ttl: Number(ap.ttl || ttl),
+					};
+				}
+			}
+			if (gdMeta && gdMeta.id && gdMeta.stored_at + (gdMeta.ttl || ttl) >= now) {
+				const dl = await gdDownloadStream(env, gdMeta.id);
+				if (dl && dl.body) {
+					const h = buildCacheHitHeaders(gdMeta.contentType, gdMeta.etag, 'HIT-GDRIVE');
+					if (gdMeta.size) h.set('Content-Length', String(gdMeta.size));
+					return new Response(dl.body, { status: 200, headers: h });
+				}
+			}
+		}
 	} catch {}
 	return null;
 }
@@ -844,13 +1077,15 @@ async function writeCache(env, ctx, cacheKey, targetUrl, upstreamResp, resHeader
 	const now = Math.floor(Date.now() / 1000);
 	const useKv = env.KV && contentLength > 0 && contentLength <= KV_MAX_BYTES;
 	const useR2 = !!env.R2;
+	const gdMax = getGDriveMaxBytes(env);
+	const useGd = isGDriveConfigured(env) && (gdMax === 0 || contentLength <= gdMax);
 
-	const recordD1 = (storage, size) => {
+	const recordD1 = (storage, size, extId = '') => {
 		if (!env.D1) return Promise.resolve();
 		return ensureD1Tables(env.D1)
 			.then(() => env.D1.prepare(
-				'INSERT OR REPLACE INTO gh_cache (url_key, url, storage, content_type, etag, size, stored_at, ttl) VALUES (?,?,?,?,?,?,?,?)'
-			).bind(cacheKey, targetUrl, storage, contentType || '', etag, size, now, ttl).run())
+				'INSERT OR REPLACE INTO gh_cache (url_key, url, storage, ext_id, content_type, etag, size, stored_at, ttl) VALUES (?,?,?,?,?,?,?,?,?)'
+			).bind(cacheKey, targetUrl, storage, extId, contentType || '', etag, size, now, ttl).run())
 			.catch(() => {});
 	};
 
@@ -876,6 +1111,21 @@ async function writeCache(env, ctx, cacheKey, targetUrl, upstreamResp, resHeader
 			);
 			const h = new Headers(resHeaders);
 			h.set('X-Cache', 'MISS-STORE-R2');
+			return new Response(clientStream, { status: 200, headers: h });
+		}
+		if (useGd && upstreamResp.body) {
+			const [clientStream, cacheStream] = upstreamResp.body.tee();
+			ctx.waitUntil(
+				gdUploadStream(env, cacheKey, targetUrl, cacheStream, contentType, contentLength, etag, now, ttl)
+					.then(uploaded => {
+						if (uploaded && uploaded.id) {
+							return recordD1('GDRIVE', Number(uploaded.size || contentLength || 0), uploaded.id);
+						}
+					})
+					.catch(() => {})
+			);
+			const h = new Headers(resHeaders);
+			h.set('X-Cache', 'MISS-STORE-GDRIVE');
 			return new Response(clientStream, { status: 200, headers: h });
 		}
 	} catch {}
@@ -1171,9 +1421,11 @@ async function listCacheEntries(env, source = 'auto', query = '') {
 	const defaultTtl = getCacheTtl(env);
 	const entries = [];
 
+	const hasGd = isGDriveConfigured(env);
 	const wantD1 = (source === 'd1' || (source === 'auto' && env && env.D1));
 	const wantKv = (source === 'kv' || (source === 'auto' && env && env.KV && !env.D1));
 	const wantR2 = (source === 'r2' || (source === 'auto' && env && env.R2 && !env.D1));
+	const wantGd = (source === 'gdrive' || (source === 'auto' && hasGd && !env.D1));
 
 	if (wantD1 && env && env.D1) {
 		await ensureD1Tables(env.D1);
@@ -1243,6 +1495,29 @@ async function listCacheEntries(env, source = 'auto', query = '') {
 		}
 	}
 
+	if (wantGd && hasGd) {
+		const files = await gdListFiles(env, 200).catch(() => []);
+		for (const f of files) {
+			const ap = f.appProperties || {};
+			const storedAt = Number(ap.stored_at || Math.floor(new Date(f.createdTime).getTime() / 1000) || 0);
+			const ttl = Number(ap.ttl || defaultTtl);
+			const expiresAt = storedAt + ttl;
+			entries.push({
+				key: f.name,
+				fileId: f.id,
+				url: f.description || '',
+				storage: 'GDRIVE',
+				source: 'GDRIVE',
+				contentType: ap.ct || f.mimeType || '',
+				size: Number(f.size || ap.size || 0),
+				storedAt,
+				ttl,
+				expiresAt,
+				expired: expiresAt < now,
+			});
+		}
+	}
+
 	return entries.filter(e => {
 		if (!q) return true;
 		return e.key.toLowerCase().includes(q) ||
@@ -1254,8 +1529,8 @@ async function listCacheEntries(env, source = 'auto', query = '') {
 
 async function deleteCacheEntries(env, payload) {
 	const mode = payload.mode || 'keys';
-	const targets = new Set(Array.isArray(payload.targets) && payload.targets.length ? payload.targets.map(s => String(s).toLowerCase()) : ['kv', 'r2', 'd1']);
-	const deleted = { kv: 0, r2: 0, d1: 0 };
+	const targets = new Set(Array.isArray(payload.targets) && payload.targets.length ? payload.targets.map(s => String(s).toLowerCase()) : ['kv', 'r2', 'd1', 'gdrive']);
+	const deleted = { kv: 0, r2: 0, d1: 0, gdrive: 0 };
 
 	const deleteKeysFromTargets = async (keys) => {
 		const unique = Array.from(new Set(keys.map(k => String(k || '').trim()).filter(Boolean)));
@@ -1267,6 +1542,10 @@ async function deleteCacheEntries(env, payload) {
 			if (targets.has('r2') && env && env.R2 && !k.startsWith(R2_SYS_PREFIX)) {
 				await env.R2.delete(k).catch(() => {});
 				deleted.r2 += 1;
+			}
+			if (targets.has('gdrive') && isGDriveConfigured(env)) {
+				const ok = await gdDeleteByKey(env, k).catch(() => false);
+				if (ok) deleted.gdrive += 1;
 			}
 			if (targets.has('d1') && env && env.D1) {
 				await ensureD1Tables(env.D1);
@@ -1319,6 +1598,16 @@ async function deleteCacheEntries(env, payload) {
 				if (storedAt && storedAt + ttl < now) expiredKeys.push(obj.key);
 			}
 		}
+		if (isGDriveConfigured(env)) {
+			const defaultTtl = getCacheTtl(env);
+			const files = await gdListFiles(env, 200).catch(() => []);
+			for (const f of files) {
+				const ap = f.appProperties || {};
+				const storedAt = Number(ap.stored_at || Math.floor(new Date(f.createdTime).getTime() / 1000) || 0);
+				const ttl = Number(ap.ttl || defaultTtl);
+				if (storedAt && storedAt + ttl < now) expiredKeys.push(f.name);
+			}
+		}
 		await deleteKeysFromTargets(expiredKeys);
 		return { ok: true, count: expiredKeys.length, deleted };
 	}
@@ -1352,6 +1641,14 @@ async function deleteCacheEntries(env, payload) {
 				}
 				cursor = listed && listed.truncated ? listed.cursor : undefined;
 			} while (cursor);
+		}
+		if (targets.has('gdrive') && isGDriveConfigured(env)) {
+			const files = await gdListFiles(env, 500).catch(() => []);
+			for (const f of files) {
+				const ok = await gdDeleteFile(env, f.id).catch(() => false);
+				if (ok) deleted.gdrive += 1;
+				if (env && env.KV && f.name) await env.KV.delete(KV_GDID_PREFIX + f.name).catch(() => {});
+			}
 		}
 		return { ok: true, deleted };
 	}
@@ -1455,7 +1752,7 @@ async function handleAdmin(request, url, env) {
 			ok: true,
 			yourIp: getClientIp(request),
 			currentHost: url.host,
-			bindings: { kv: !!(env && env.KV), r2: !!(env && env.R2), d1: !!(env && env.D1) },
+			bindings: { kv: !!(env && env.KV), r2: !!(env && env.R2), d1: !!(env && env.D1), gdrive: isGDriveConfigured(env) },
 			ruleStorage,
 			cacheTtl: getCacheTtl(env),
 			rateLimit: cfg.rateLimit,
@@ -2676,6 +2973,7 @@ tbody tr:hover td { background: var(--a-hover); }
 						<label class="chk-lbl"><input type="checkbox" class="del-target" value="kv" checked> KV</label>
 						<label class="chk-lbl"><input type="checkbox" class="del-target" value="r2" checked> R2</label>
 						<label class="chk-lbl"><input type="checkbox" class="del-target" value="d1" checked> D1</label>
+						<label class="chk-lbl"><input type="checkbox" class="del-target" value="gdrive" checked> Google Drive</label>
 						<button class="abtn abtn-danger" id="del-url-btn">立即删除</button>
 					</div>
 				</div>
@@ -2688,6 +2986,7 @@ tbody tr:hover td { background: var(--a-hover); }
 							<option value="d1">仅 D1 索引</option>
 							<option value="kv">仅 KV</option>
 							<option value="r2">仅 R2</option>
+							<option value="gdrive">仅 Google Drive</option>
 						</select>
 					</div>
 					<div class="tb-grp">
@@ -2695,6 +2994,7 @@ tbody tr:hover td { background: var(--a-hover); }
 						<button class="abtn" id="prune-expired-btn">清理过期</button>
 						<button class="abtn abtn-danger" data-purge="kv">清空 KV</button>
 						<button class="abtn abtn-danger" data-purge="r2">清空 R2</button>
+						<button class="abtn abtn-danger" data-purge="gdrive">清空 GD</button>
 						<button class="abtn abtn-danger" data-purge="d1">清空 D1</button>
 					</div>
 				</div>
@@ -2820,7 +3120,7 @@ tbody tr:hover td { background: var(--a-hover); }
 		currentView = name;
 		document.querySelectorAll('.nav-item').forEach(function(n) { n.classList.toggle('active', n.getAttribute('data-view') === name); });
 		document.querySelectorAll('.view').forEach(function(v) { v.classList.toggle('active', v.id === 'view-' + name); });
-		var titles = { overview: '运行总览', logs: '访问日志（谁访问了什么资源）', ips: 'IP 与限流控制', cache: '缓存管理 (KV / R2 / D1)' };
+		var titles = { overview: '运行总览', logs: '访问日志（谁访问了什么资源）', ips: 'IP 与限流控制', cache: '缓存管理 (KV / R2 / Google Drive / D1)' };
 		$('page-title').textContent = titles[name] || 'Console';
 		$('sidebar').classList.remove('open');
 		if (name === 'logs') loadLogs();
@@ -2839,7 +3139,8 @@ tbody tr:hover td { background: var(--a-hover); }
 			$('sys-pills').innerHTML =
 				'<span class="sp' + (d.bindings.d1 ? ' on' : '') + '">D1</span>' +
 				'<span class="sp' + (d.bindings.kv ? ' on' : '') + '">KV</span>' +
-				'<span class="sp' + (d.bindings.r2 ? ' on' : '') + '">R2</span>';
+				'<span class="sp' + (d.bindings.r2 ? ' on' : '') + '">R2</span>' +
+				'<span class="sp' + (d.bindings.gdrive ? ' on' : '') + '">GD</span>';
 			var syncText = { D1: 'D1 强一致', R2: 'R2 强一致', KV: 'KV 独立键', Memory: '仅单节点内存' };
 			$('sys-sync').textContent = syncText[d.ruleStorage] || d.ruleStorage;
 
@@ -3179,14 +3480,14 @@ tbody tr:hover td { background: var(--a-hover); }
 		if (!keys.length) return;
 		api('/admin/api/cache/delete', {
 			method: 'POST', headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ mode: 'keys', keys: keys, targets: ['kv', 'r2', 'd1'] })
+			body: JSON.stringify({ mode: 'keys', keys: keys, targets: ['kv', 'r2', 'd1', 'gdrive'] })
 		}).then(function() { toast('已删除 ' + keys.length + ' 项缓存'); refreshCurrent(false); });
 	});
 
 	$('prune-expired-btn').addEventListener('click', function() {
 		api('/admin/api/cache/delete', {
 			method: 'POST', headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ mode: 'expired', targets: ['kv', 'r2', 'd1'] })
+			body: JSON.stringify({ mode: 'expired', targets: ['kv', 'r2', 'd1', 'gdrive'] })
 		}).then(function(d) { toast('已清理 ' + (d.count || 0) + ' 条过期缓存'); refreshCurrent(false); });
 	});
 
@@ -3215,7 +3516,7 @@ tbody tr:hover td { background: var(--a-hover); }
 			var key = cacheBtn.getAttribute('data-cache-del');
 			api('/admin/api/cache/delete', {
 				method: 'POST', headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ mode: 'keys', keys: [key], targets: ['kv', 'r2', 'd1'] })
+				body: JSON.stringify({ mode: 'keys', keys: [key], targets: ['kv', 'r2', 'd1', 'gdrive'] })
 			}).then(function() { toast('缓存已删除'); refreshCurrent(false); });
 			return;
 		}
