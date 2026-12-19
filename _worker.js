@@ -1,7 +1,7 @@
 // ============================================================
 //  GitHub Accelerator - Cloudflare Pages Worker
-//  Single-file reverse proxy, link generator, IP rate limiter,
-//  and hidden /admin control panel.
+//  Reverse proxy, link generator, cross-domain IP ban & rate
+//  limiter, access audit logging, and standalone /admin SPA.
 // ============================================================
 
 const ALLOWED_EXACT_HOSTS = new Set([
@@ -41,16 +41,33 @@ const DEFAULT_RATE_LIMIT = 20;
 const DEFAULT_RATE_WINDOW = 60;
 const ADMIN_COOKIE_NAME = 'gh_admin_sid';
 const ADMIN_SESSION_TTL = 86400;
-const KV_RL_PREFIX = 'rl:';
-const KV_CFG_KEY = 'cfg:settings';
-const MEM_IP_CAP = 5000;
 
-// Best-effort per-isolate fallback when D1 is not bound (and burst guard for KV)
+// Internal storage namespaces (never treated as user cache entries)
+const KV_RL_PREFIX = 'rl:';
+const KV_RULE_PREFIX = 'rule:';
+const KV_LOG_PREFIX = 'log:';
+const KV_CFG_KEY = 'cfg:settings';
+const R2_SYS_PREFIX = '_sys/';
+const R2_RULES_KEY = '_sys/rules.json';
+const MEM_IP_CAP = 5000;
+const MEM_LOG_CAP = 300;
+const KV_LOG_TTL = 86400;
+
+// Per-isolate memory state (fast cache / fallback)
 const memIpLogs = new Map();
+const memIpRules = new Map();
+const memAccessLogs = [];
 const memSettings = { rateLimit: null, rateWindow: null };
 let d1Initialized = false;
 
-// ---------- Utilities ----------
+// ---------- Core Utilities ----------
+
+function isInternalKvKey(name) {
+	return name.startsWith(KV_RL_PREFIX) ||
+		name.startsWith(KV_RULE_PREFIX) ||
+		name.startsWith(KV_LOG_PREFIX) ||
+		name === KV_CFG_KEY;
+}
 
 function isAllowedHost(hostname) {
 	const h = (hostname || '').toLowerCase();
@@ -97,6 +114,32 @@ function getClientIp(request) {
 
 function getClientCountry(request) {
 	return (request.headers.get('CF-IPCountry') || '').trim().toUpperCase();
+}
+
+function parseShortUa(ua) {
+	const s = String(ua || '').trim();
+	if (!s) return 'Unknown';
+	const cli = s.match(/^(git\/[\d.]+|curl\/[\d.]+|Wget\/[\d.]+|Go-http-client\/[\d.]+|python-requests\/[\d.]+|aria2\/[\d.]+)/i);
+	if (cli) return cli[1];
+	if (/Edg\//.test(s)) return 'Edge';
+	if (/OPR\/|Opera/.test(s)) return 'Opera';
+	if (/Chrome\//.test(s) && !/Chromium/.test(s)) return 'Chrome';
+	if (/Firefox\//.test(s)) return 'Firefox';
+	if (/Safari\//.test(s) && !/Chrome/.test(s)) return 'Safari';
+	return s.split(/\s+/)[0].slice(0, 24);
+}
+
+function classifyResource(pathname, targetUrlStr) {
+	if (pathname === '/' || pathname === '/index.html') return 'Home';
+	const t = String(targetUrlStr || '').toLowerCase();
+	if (t.includes('/git-upload-pack') || t.includes('/git-receive-pack') || t.includes('/info/refs') || /\.git(?:$|\?)/.test(t)) return 'Git';
+	if (t.includes('raw.githubusercontent.com') || t.includes('/raw/')) return 'Raw';
+	if (t.includes('/releases/download/') || t.includes('release-assets.githubusercontent.com') || t.includes('objects.githubusercontent.com')) return 'Release';
+	if (t.includes('/archive/') || t.includes('codeload.github.com')) return 'Archive';
+	if (t.includes('api.github.com')) return 'API';
+	if (t.includes('gist.github')) return 'Gist';
+	if (t.includes('githubassets.com') || t.includes('avatars.githubusercontent.com') || t.includes('camo.githubusercontent.com') || t.includes('user-images.githubusercontent.com')) return 'Asset';
+	return 'Page';
 }
 
 function escapeHtml(str) {
@@ -147,9 +190,7 @@ function parseCookies(header) {
 	for (const part of header.split(';')) {
 		const idx = part.indexOf('=');
 		if (idx <= 0) continue;
-		const k = part.slice(0, idx).trim();
-		const v = part.slice(idx + 1).trim();
-		out[k] = v;
+		out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
 	}
 	return out;
 }
@@ -182,8 +223,7 @@ async function isAdminAuthenticated(request, env) {
 	if (!secret) return false;
 	const auth = request.headers.get('Authorization') || '';
 	if (auth.startsWith('Bearer ')) {
-		const token = auth.slice(7).trim();
-		if (await timingSafeEqualStr(token, secret)) return true;
+		if (await timingSafeEqualStr(auth.slice(7).trim(), secret)) return true;
 	}
 	const cookies = parseCookies(request.headers.get('Cookie') || '');
 	const sid = cookies[ADMIN_COOKIE_NAME];
@@ -220,7 +260,7 @@ function resolveTargetUrl(rawPath, search = '') {
 	return 'https://github.com/' + text;
 }
 
-// ---------- D1 Schema Management ----------
+// ---------- D1 Schema ----------
 
 async function ensureD1Tables(d1) {
 	if (!d1 || d1Initialized) return;
@@ -235,9 +275,7 @@ async function ensureD1Tables(d1) {
 			stored_at INTEGER NOT NULL,
 			ttl INTEGER NOT NULL
 		)`).run();
-		try {
-			await d1.prepare(`ALTER TABLE gh_cache ADD COLUMN url TEXT DEFAULT ''`).run();
-		} catch { /* column already exists */ }
+		try { await d1.prepare(`ALTER TABLE gh_cache ADD COLUMN url TEXT DEFAULT ''`).run(); } catch {}
 
 		await d1.prepare(`CREATE TABLE IF NOT EXISTS ip_logs (
 			ip TEXT PRIMARY KEY,
@@ -249,8 +287,25 @@ async function ensureD1Tables(d1) {
 			status TEXT NOT NULL DEFAULT 'normal',
 			note TEXT DEFAULT '',
 			last_path TEXT DEFAULT '',
+			last_host TEXT DEFAULT '',
 			last_seen INTEGER NOT NULL DEFAULT 0,
 			first_seen INTEGER NOT NULL DEFAULT 0
+		)`).run();
+		try { await d1.prepare(`ALTER TABLE ip_logs ADD COLUMN last_host TEXT DEFAULT ''`).run(); } catch {}
+
+		await d1.prepare(`CREATE TABLE IF NOT EXISTS access_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts INTEGER NOT NULL,
+			ip TEXT NOT NULL,
+			country TEXT DEFAULT '',
+			host TEXT DEFAULT '',
+			method TEXT DEFAULT 'GET',
+			path TEXT DEFAULT '',
+			target TEXT DEFAULT '',
+			type TEXT DEFAULT 'Page',
+			status INTEGER DEFAULT 200,
+			cache TEXT DEFAULT '',
+			ua TEXT DEFAULT ''
 		)`).run();
 
 		await d1.prepare(`CREATE TABLE IF NOT EXISTS admin_settings (
@@ -259,8 +314,142 @@ async function ensureD1Tables(d1) {
 		)`).run();
 
 		d1Initialized = true;
+	} catch { /* degrade gracefully */ }
+}
+
+// ---------- Isolated Rule Store (Cross-Domain Safe: D1 > R2 > KV > Memory) ----------
+// Rules are NEVER written by traffic requests, eliminating KV overwrite races!
+
+async function readR2RulesMap(env) {
+	if (!env || !env.R2) return null;
+	try {
+		const obj = await env.R2.get(R2_RULES_KEY);
+		if (!obj) return {};
+		const data = await obj.json();
+		return (data && typeof data === 'object') ? data : {};
 	} catch {
-		/* D1 unavailable; degrade gracefully */
+		return null;
+	}
+}
+
+async function getIpRule(env, ip) {
+	// 1. D1 (strongly consistent)
+	if (env && env.D1) {
+		try {
+			await ensureD1Tables(env.D1);
+			const row = await env.D1.prepare('SELECT status, note FROM ip_logs WHERE ip = ?').bind(ip).first();
+			if (row && (row.status === 'banned' || row.status === 'whitelist')) {
+				return { status: row.status, note: row.note || '' };
+			}
+			return { status: 'normal', note: '' };
+		} catch {}
+	}
+	// 2. R2 (strongly consistent across all domains & isolates!)
+	if (env && env.R2) {
+		const map = await readR2RulesMap(env);
+		if (map !== null) {
+			const r = map[ip];
+			if (r && (r.status === 'banned' || r.status === 'whitelist')) {
+				return { status: r.status, note: r.note || '', updatedAt: r.updatedAt || 0 };
+			}
+			return { status: 'normal', note: '', updatedAt: 0 };
+		}
+	}
+	// 3. Dedicated KV rule key (never overwritten by traffic!)
+	if (env && env.KV) {
+		try {
+			const kvRule = await env.KV.get(KV_RULE_PREFIX + ip, 'json');
+			const memRule = memIpRules.get(ip);
+			if (kvRule && memRule) {
+				return (Number(kvRule.updatedAt || 0) >= Number(memRule.updatedAt || 0)) ? kvRule : memRule;
+			}
+			if (kvRule && (kvRule.status === 'banned' || kvRule.status === 'whitelist')) return kvRule;
+			if (memRule) return memRule;
+			return { status: 'normal', note: '', updatedAt: 0 };
+		} catch {}
+	}
+	// 4. Memory fallback
+	return memIpRules.get(ip) || { status: 'normal', note: '', updatedAt: 0 };
+}
+
+async function getAllIpRulesMap(env) {
+	const out = new Map();
+	if (env && env.D1) {
+		try {
+			await ensureD1Tables(env.D1);
+			const res = await env.D1.prepare("SELECT ip, status, note FROM ip_logs WHERE status != 'normal'").all();
+			for (const r of (res && res.results) || []) {
+				out.set(r.ip, { status: r.status, note: r.note || '' });
+			}
+			return out;
+		} catch {}
+	}
+	if (env && env.R2) {
+		const map = await readR2RulesMap(env);
+		if (map !== null) {
+			for (const [ip, r] of Object.entries(map)) {
+				if (r && (r.status === 'banned' || r.status === 'whitelist')) out.set(ip, r);
+			}
+			return out;
+		}
+	}
+	if (env && env.KV) {
+		try {
+			const listed = await env.KV.list({ prefix: KV_RULE_PREFIX, limit: 1000 });
+			const keys = (listed && listed.keys) || [];
+			const vals = await Promise.all(keys.map(k => env.KV.get(k.name, 'json').catch(() => null)));
+			for (let i = 0; i < keys.length; i++) {
+				const ip = keys[i].name.slice(KV_RULE_PREFIX.length);
+				const v = vals[i];
+				if (v && (v.status === 'banned' || v.status === 'whitelist')) out.set(ip, v);
+			}
+		} catch {}
+	}
+	for (const [ip, r] of memIpRules.entries()) {
+		const ex = out.get(ip);
+		if (!ex || Number(r.updatedAt || 0) >= Number(ex.updatedAt || 0)) {
+			if (r.status === 'banned' || r.status === 'whitelist') out.set(ip, r);
+			else out.delete(ip);
+		}
+	}
+	return out;
+}
+
+async function setIpRule(env, ip, status, note = '') {
+	const nowMs = Date.now();
+	const nowSec = Math.floor(nowMs / 1000);
+	const cleanNote = String(note || '').slice(0, 120);
+
+	if (status === 'normal') {
+		memIpRules.set(ip, { status: 'normal', note: '', updatedAt: nowMs });
+	} else {
+		memIpRules.set(ip, { status, note: cleanNote, updatedAt: nowMs });
+	}
+
+	if (env && env.D1) {
+		await ensureD1Tables(env.D1);
+		await env.D1.prepare(`
+			INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, note, last_path, last_host, last_seen, first_seen)
+			VALUES (?, '', 0, 0, ?, 0, ?, ?, '', '', ?, ?)
+			ON CONFLICT(ip) DO UPDATE SET
+				status = excluded.status,
+				note = CASE WHEN excluded.note != '' THEN excluded.note ELSE ip_logs.note END
+		`).bind(ip, nowSec, status, cleanNote, nowSec, nowSec).run();
+	}
+	if (env && env.R2) {
+		const map = (await readR2RulesMap(env)) || {};
+		if (status === 'normal') delete map[ip];
+		else map[ip] = { status, note: cleanNote, updatedAt: nowMs };
+		await env.R2.put(R2_RULES_KEY, JSON.stringify(map), {
+			httpMetadata: { contentType: 'application/json' },
+		});
+	}
+	if (env && env.KV) {
+		if (status === 'normal') {
+			await env.KV.delete(KV_RULE_PREFIX + ip);
+		} else {
+			await env.KV.put(KV_RULE_PREFIX + ip, JSON.stringify({ ip, status, note: cleanNote, updatedAt: nowMs }));
+		}
 	}
 }
 
@@ -275,9 +464,8 @@ async function getRateLimitConfig(env) {
 		if (env && env.D1) {
 			await ensureD1Tables(env.D1);
 			const res = await env.D1.prepare('SELECT key, value FROM admin_settings WHERE key IN (?, ?)').bind('rate_limit', 'rate_window').all();
-			const rows = (res && res.results) || [];
 			const cfg = { ...fallback };
-			for (const r of rows) {
+			for (const r of (res && res.results) || []) {
 				const n = Number(r.value);
 				if (!isFinite(n)) continue;
 				if (r.key === 'rate_limit') cfg.rateLimit = Math.max(0, Math.min(10000, Math.floor(n)));
@@ -294,7 +482,7 @@ async function getRateLimitConfig(env) {
 				};
 			}
 		}
-	} catch { /* fallback */ }
+	} catch {}
 	return fallback;
 }
 
@@ -319,11 +507,11 @@ function pruneMemIpLogs() {
 	const entries = Array.from(memIpLogs.entries()).sort((a, b) => a[1].last_seen - b[1].last_seen);
 	const removeCount = Math.floor(MEM_IP_CAP * 0.2);
 	for (let i = 0; i < removeCount && i < entries.length; i++) {
-		if (entries[i][1].status === 'normal') memIpLogs.delete(entries[i][0]);
+		memIpLogs.delete(entries[i][0]);
 	}
 }
 
-async function checkAndRecordIp(request, env, ctx, targetPath) {
+async function checkAndRecordIp(request, env, ctx, targetPath, host) {
 	const ip = getClientIp(request);
 	const country = getClientCountry(request);
 	const now = Math.floor(Date.now() / 1000);
@@ -331,16 +519,20 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 	const limit = cfg.rateLimit;
 	const win = cfg.rateWindow;
 	const shortPath = String(targetPath || '').slice(0, 240);
+	const shortHost = String(host || '').slice(0, 120);
+
+	// Step 1: Check isolated Rule Store first (D1 > R2 > KV rule: > Memory)
+	const rule = await getIpRule(env, ip);
+	const status = rule.status || 'normal';
 
 	// 1. D1 strongly consistent path
 	if (env && env.D1) {
 		try {
 			await ensureD1Tables(env.D1);
 			const row = await env.D1.prepare(
-				'SELECT status, window_start, window_count, total_requests, blocked_requests, first_seen FROM ip_logs WHERE ip = ?'
+				'SELECT window_start, window_count, total_requests, blocked_requests, first_seen FROM ip_logs WHERE ip = ?'
 			).bind(ip).first();
 
-			const status = (row && row.status) || 'normal';
 			const firstSeen = (row && row.first_seen) || now;
 			let total = (row && row.total_requests) || 0;
 			let blocked = (row && row.blocked_requests) || 0;
@@ -350,9 +542,16 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 			if (status === 'banned') {
 				blocked += 1;
 				ctx.waitUntil(
-					env.D1.prepare(
-						'UPDATE ip_logs SET blocked_requests = ?, last_seen = ?, last_path = ?, country = ? WHERE ip = ?'
-					).bind(blocked, now, shortPath, country, ip).run().catch(() => {})
+					env.D1.prepare(`
+						INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, last_path, last_host, last_seen, first_seen)
+						VALUES (?, ?, ?, ?, ?, ?, 'banned', ?, ?, ?, ?)
+						ON CONFLICT(ip) DO UPDATE SET
+							country = excluded.country,
+							blocked_requests = excluded.blocked_requests,
+							last_path = excluded.last_path,
+							last_host = excluded.last_host,
+							last_seen = excluded.last_seen
+					`).bind(ip, country, total, blocked, wStart, wCount, shortPath, shortHost, now, firstSeen).run().catch(() => {})
 				);
 				return { allowed: false, status: 403, remaining: 0, limit, retryAfter: 0, ip };
 			}
@@ -366,59 +565,46 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 				blocked += 1;
 				const retryAfter = Math.max(1, win - (now - wStart));
 				await env.D1.prepare(`
-					INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, last_path, last_seen, first_seen)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, last_path, last_host, last_seen, first_seen)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(ip) DO UPDATE SET
 						country = excluded.country,
 						blocked_requests = excluded.blocked_requests,
 						last_path = excluded.last_path,
+						last_host = excluded.last_host,
 						last_seen = excluded.last_seen
-				`).bind(ip, country, total, blocked, wStart, wCount, status, shortPath, now, firstSeen).run();
+				`).bind(ip, country, total, blocked, wStart, wCount, status, shortPath, shortHost, now, firstSeen).run();
 				return { allowed: false, status: 429, remaining: 0, limit, retryAfter, ip };
 			}
 
 			wCount += 1;
 			total += 1;
 			await env.D1.prepare(`
-				INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, last_path, last_seen, first_seen)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, last_path, last_host, last_seen, first_seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(ip) DO UPDATE SET
 					country = excluded.country,
 					total_requests = excluded.total_requests,
 					window_start = excluded.window_start,
 					window_count = excluded.window_count,
 					last_path = excluded.last_path,
+					last_host = excluded.last_host,
 					last_seen = excluded.last_seen
-			`).bind(ip, country, total, blocked, wStart, wCount, status, shortPath, now, firstSeen).run();
+			`).bind(ip, country, total, blocked, wStart, wCount, status, shortPath, shortHost, now, firstSeen).run();
 
-			return {
-				allowed: true,
-				remaining: limit > 0 ? Math.max(0, limit - wCount) : 9999,
-				limit,
-				ip,
-			};
-		} catch {
-			/* fall through to KV/memory if D1 query fails */
-		}
+			return { allowed: true, remaining: limit > 0 ? Math.max(0, limit - wCount) : 9999, limit, ip };
+		} catch {}
 	}
 
-	// 2. KV + in-memory burst guard path (when D1 is not bound)
+	// 2. KV stats + Memory burst guard (Notice: rl:<ip> NEVER stores or overwrites status!)
+	let rec = memIpLogs.get(ip);
 	if (env && env.KV) {
 		try {
-			const kvKey = KV_RL_PREFIX + ip;
-			let rec = memIpLogs.get(ip);
-			const kvRec = await env.KV.get(kvKey, 'json');
+			const kvRec = await env.KV.get(KV_RL_PREFIX + ip, 'json');
 			if (kvRec && typeof kvRec === 'object') {
 				if (!rec) {
 					rec = { ...kvRec };
 				} else {
-					const kvStatusTs = Number(kvRec.status_updated_at || 0);
-					const memStatusTs = Number(rec.status_updated_at || 0);
-					if (kvStatusTs > memStatusTs) {
-						rec.status = kvRec.status;
-						rec.status_updated_at = kvStatusTs;
-						if (kvRec.note) rec.note = kvRec.note;
-					}
 					if (kvRec.window_start > rec.window_start) {
 						rec.window_start = kvRec.window_start;
 						rec.window_count = kvRec.window_count || 0;
@@ -430,75 +616,31 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 					rec.last_seen = Math.max(rec.last_seen || 0, kvRec.last_seen || 0);
 				}
 			}
-			if (!rec) {
-				rec = {
-					ip, country, total_requests: 0, blocked_requests: 0,
-					window_start: now, window_count: 0, status: 'normal', status_updated_at: 0,
-					note: '', last_path: shortPath, last_seen: now, first_seen: now,
-				};
-			}
-
-			if (rec.status === 'banned') {
-				rec.blocked_requests += 1;
-				rec.last_seen = now;
-				rec.last_path = shortPath;
-				rec.country = country || rec.country;
-				memIpLogs.set(ip, rec);
-				ctx.waitUntil(env.KV.put(kvKey, JSON.stringify(rec)).catch(() => {}));
-				return { allowed: false, status: 403, remaining: 0, limit, retryAfter: 0, ip };
-			}
-
-			if (now - rec.window_start >= win) {
-				rec.window_start = now;
-				rec.window_count = 0;
-			}
-
-			if (rec.status !== 'whitelist' && limit > 0 && rec.window_count >= limit) {
-				rec.blocked_requests += 1;
-				rec.last_seen = now;
-				rec.last_path = shortPath;
-				rec.country = country || rec.country;
-				memIpLogs.set(ip, rec);
-				const retryAfter = Math.max(1, win - (now - rec.window_start));
-				ctx.waitUntil(env.KV.put(kvKey, JSON.stringify(rec)).catch(() => {}));
-				return { allowed: false, status: 429, remaining: 0, limit, retryAfter, ip };
-			}
-
-			rec.window_count += 1;
-			rec.total_requests += 1;
-			rec.last_seen = now;
-			rec.last_path = shortPath;
-			rec.country = country || rec.country;
-			memIpLogs.set(ip, rec);
-			pruneMemIpLogs();
-			ctx.waitUntil(env.KV.put(kvKey, JSON.stringify(rec)).catch(() => {}));
-			return {
-				allowed: true,
-				remaining: limit > 0 ? Math.max(0, limit - rec.window_count) : 9999,
-				limit,
-				ip,
-			};
-		} catch {
-			/* fall through to memory */
-		}
+		} catch {}
 	}
-
-	// 3. Pure in-memory fallback (no D1 and no KV bound)
-	let rec = memIpLogs.get(ip);
 	if (!rec) {
 		rec = {
 			ip, country, total_requests: 0, blocked_requests: 0,
-			window_start: now, window_count: 0, status: 'normal',
-			note: '', last_path: shortPath, last_seen: now, first_seen: now,
+			window_start: now, window_count: 0,
+			last_path: shortPath, last_host: shortHost, last_seen: now, first_seen: now,
 		};
-		memIpLogs.set(ip, rec);
-		pruneMemIpLogs();
 	}
 
-	if (rec.status === 'banned') {
+	const persistStats = () => {
+		memIpLogs.set(ip, rec);
+		pruneMemIpLogs();
+		if (env && env.KV) {
+			ctx.waitUntil(env.KV.put(KV_RL_PREFIX + ip, JSON.stringify(rec)).catch(() => {}));
+		}
+	};
+
+	if (status === 'banned') {
 		rec.blocked_requests += 1;
 		rec.last_seen = now;
 		rec.last_path = shortPath;
+		rec.last_host = shortHost;
+		rec.country = country || rec.country;
+		persistStats();
 		return { allowed: false, status: 403, remaining: 0, limit, retryAfter: 0, ip };
 	}
 
@@ -507,10 +649,13 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 		rec.window_count = 0;
 	}
 
-	if (rec.status !== 'whitelist' && limit > 0 && rec.window_count >= limit) {
+	if (status !== 'whitelist' && limit > 0 && rec.window_count >= limit) {
 		rec.blocked_requests += 1;
 		rec.last_seen = now;
 		rec.last_path = shortPath;
+		rec.last_host = shortHost;
+		rec.country = country || rec.country;
+		persistStats();
 		return { allowed: false, status: 429, remaining: 0, limit, retryAfter: Math.max(1, win - (now - rec.window_start)), ip };
 	}
 
@@ -518,13 +663,123 @@ async function checkAndRecordIp(request, env, ctx, targetPath) {
 	rec.total_requests += 1;
 	rec.last_seen = now;
 	rec.last_path = shortPath;
+	rec.last_host = shortHost;
 	rec.country = country || rec.country;
-	return {
-		allowed: true,
-		remaining: limit > 0 ? Math.max(0, limit - rec.window_count) : 9999,
-		limit,
-		ip,
-	};
+	persistStats();
+
+	return { allowed: true, remaining: limit > 0 ? Math.max(0, limit - rec.window_count) : 9999, limit, ip };
+}
+
+// ---------- Access Audit Logs (Who Accessed What Resource) ----------
+
+async function recordAccessLog(env, entry) {
+	memAccessLogs.unshift(entry);
+	if (memAccessLogs.length > MEM_LOG_CAP) memAccessLogs.length = MEM_LOG_CAP;
+
+	try {
+		if (env && env.D1) {
+			await ensureD1Tables(env.D1);
+			await env.D1.prepare(
+				'INSERT INTO access_logs (ts, ip, country, host, method, path, target, type, status, cache, ua) VALUES (?,?,?,?,?,?,?,?,?,?,?)'
+			).bind(
+				entry.ts, entry.ip, entry.country, entry.host, entry.method,
+				entry.path, entry.target, entry.type, entry.status, entry.cache, entry.ua
+			).run();
+			if (Math.random() < 0.05) {
+				await env.D1.prepare(
+					'DELETE FROM access_logs WHERE id NOT IN (SELECT id FROM access_logs ORDER BY id DESC LIMIT 2000)'
+				).run().catch(() => {});
+			}
+			return;
+		}
+		if (env && env.KV) {
+			const invTs = String(9999999999999 - Date.now()).padStart(13, '0');
+			const rand = Math.random().toString(36).slice(2, 7);
+			await env.KV.put(KV_LOG_PREFIX + invTs + ':' + rand, JSON.stringify(entry), {
+				expirationTtl: KV_LOG_TTL,
+			});
+		}
+	} catch {}
+}
+
+async function listAccessLogs(env, filters = {}) {
+	const limit = Math.min(Math.max(Number(filters.limit || 150), 10), 500);
+	let items = [];
+
+	if (env && env.D1) {
+		try {
+			await ensureD1Tables(env.D1);
+			const res = await env.D1.prepare(
+				'SELECT ts, ip, country, host, method, path, target, type, status, cache, ua FROM access_logs ORDER BY id DESC LIMIT ?'
+			).bind(limit).all();
+			items = (res && res.results) || [];
+		} catch {}
+	} else if (env && env.KV) {
+		try {
+			const listed = await env.KV.list({ prefix: KV_LOG_PREFIX, limit: Math.min(limit, 200) });
+			const keys = (listed && listed.keys) || [];
+			const vals = await Promise.all(keys.map(k => env.KV.get(k.name, 'json').catch(() => null)));
+			const seen = new Set();
+			for (const v of vals) {
+				if (v && v.ts) {
+					const sig = `${v.ts}|${v.ip}|${v.path}|${v.status}`;
+					seen.add(sig);
+					items.push(v);
+				}
+			}
+			for (const m of memAccessLogs) {
+				const sig = `${m.ts}|${m.ip}|${m.path}|${m.status}`;
+				if (!seen.has(sig)) items.push(m);
+			}
+			items.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+		} catch {
+			items = memAccessLogs.slice(0, limit);
+		}
+	} else {
+		items = memAccessLogs.slice(0, limit);
+	}
+
+	const q = String(filters.q || '').trim().toLowerCase();
+	const ipFilter = String(filters.ip || '').trim().toLowerCase();
+	const hostFilter = String(filters.host || '').trim().toLowerCase();
+	const statusFilter = String(filters.status || 'all').trim();
+	const typeFilter = String(filters.type || 'all').trim();
+
+	const hostsSet = new Set();
+	for (const it of items) if (it.host) hostsSet.add(it.host);
+
+	const filtered = items.filter(it => {
+		if (ipFilter && (it.ip || '').toLowerCase() !== ipFilter) return false;
+		if (hostFilter && hostFilter !== 'all' && (it.host || '').toLowerCase() !== hostFilter) return false;
+		if (statusFilter !== 'all') {
+			if (statusFilter === 'blocked' && it.status !== 403 && it.status !== 429) return false;
+			else if (statusFilter !== 'blocked' && String(it.status) !== statusFilter) return false;
+		}
+		if (typeFilter !== 'all' && it.type !== typeFilter) return false;
+		if (q) {
+			const hay = `${it.ip} ${it.host} ${it.path} ${it.target} ${it.ua} ${it.country} ${it.type}`.toLowerCase();
+			if (!hay.includes(q)) return false;
+		}
+		return true;
+	});
+
+	return { items: filtered.slice(0, limit), hosts: Array.from(hostsSet).sort() };
+}
+
+async function clearAccessLogs(env) {
+	memAccessLogs.length = 0;
+	if (env && env.D1) {
+		await ensureD1Tables(env.D1);
+		await env.D1.prepare('DELETE FROM access_logs').run();
+	}
+	if (env && env.KV) {
+		let cursor;
+		do {
+			const listed = await env.KV.list({ prefix: KV_LOG_PREFIX, cursor, limit: 1000 });
+			await Promise.all(((listed && listed.keys) || []).map(k => env.KV.delete(k.name).catch(() => {})));
+			cursor = listed && !listed.list_complete ? listed.cursor : undefined;
+		} while (cursor);
+	}
 }
 
 // ---------- Persistent Storage Cache (KV / R2 / D1) ----------
@@ -579,7 +834,7 @@ async function readCache(env, cacheKey, ttl) {
 				}
 			}
 		}
-	} catch { /* fallback to upstream */ }
+	} catch {}
 	return null;
 }
 
@@ -623,7 +878,7 @@ async function writeCache(env, ctx, cacheKey, targetUrl, upstreamResp, resHeader
 			h.set('X-Cache', 'MISS-STORE-R2');
 			return new Response(clientStream, { status: 200, headers: h });
 		}
-	} catch { /* ignore cache write error */ }
+	} catch {}
 	return null;
 }
 
@@ -746,9 +1001,7 @@ async function proxyRequest(request, targetUrlStr, host, env, ctx, rateInfo) {
 				const rewritten = rewriteHtmlLinks(raw, target, host);
 				resHeaders.set('Cache-Control', 'no-store');
 				return new Response(rewritten, { status: 200, headers: resHeaders });
-			} catch {
-				/* fallback to streaming */
-			}
+			} catch {}
 		}
 
 		if (contentType.includes('text/html')) {
@@ -765,40 +1018,50 @@ async function proxyRequest(request, targetUrlStr, host, env, ctx, rateInfo) {
 	return renderErrorPage(508, 'Too Many Redirects', 'Exceeded maximum redirect limit (6).', '', request);
 }
 
-// ---------- Admin API Implementation ----------
+// ---------- Admin Data Operations ----------
 
 async function listAllIps(env, query = '', statusFilter = 'all') {
 	const q = query.trim().toLowerCase();
 	const now = Math.floor(Date.now() / 1000);
 	const cfg = await getRateLimitConfig(env);
-	let items = [];
+	const rulesMap = await getAllIpRulesMap(env);
+	const byIp = new Map();
 
 	if (env && env.D1) {
 		await ensureD1Tables(env.D1);
 		const res = await env.D1.prepare(
-			'SELECT ip, country, total_requests, blocked_requests, window_start, window_count, status, note, last_path, last_seen, first_seen FROM ip_logs ORDER BY last_seen DESC LIMIT 500'
+			'SELECT ip, country, total_requests, blocked_requests, window_start, window_count, status, note, last_path, last_host, last_seen, first_seen FROM ip_logs ORDER BY last_seen DESC LIMIT 500'
 		).all();
-		items = (res && res.results) || [];
-	} else if (env && env.KV) {
-		const listed = await env.KV.list({ prefix: KV_RL_PREFIX, limit: 500 });
-		const keys = (listed && listed.keys) || [];
-		const fetched = await Promise.all(keys.map(k => env.KV.get(k.name, 'json').catch(() => null)));
-		const byIp = new Map();
-		for (const r of fetched) {
-			if (r && r.ip) byIp.set(r.ip, r);
+		for (const r of (res && res.results) || []) byIp.set(r.ip, r);
+	} else {
+		if (env && env.KV) {
+			const listed = await env.KV.list({ prefix: KV_RL_PREFIX, limit: 500 });
+			const keys = (listed && listed.keys) || [];
+			const fetched = await Promise.all(keys.map(k => env.KV.get(k.name, 'json').catch(() => null)));
+			for (const r of fetched) if (r && r.ip) byIp.set(r.ip, r);
 		}
 		for (const [ip, r] of memIpLogs.entries()) {
-			const existing = byIp.get(ip);
-			if (!existing || (r.status_updated_at || 0) > (existing.status_updated_at || 0) || r.last_seen > existing.last_seen) {
-				byIp.set(ip, r);
+			const ex = byIp.get(ip);
+			if (!ex || (r.last_seen || 0) >= (ex.last_seen || 0)) byIp.set(ip, r);
+		}
+		// Ensure manually banned/whitelisted IPs with no traffic yet appear too
+		for (const [ip, rule] of rulesMap.entries()) {
+			if (!byIp.has(ip)) {
+				byIp.set(ip, {
+					ip, country: '', total_requests: 0, blocked_requests: 0,
+					window_start: 0, window_count: 0, status: rule.status,
+					note: rule.note || '', last_path: '', last_host: '',
+					last_seen: Math.floor((rule.updatedAt || Date.now()) / 1000),
+					first_seen: Math.floor((rule.updatedAt || Date.now()) / 1000),
+				});
 			}
 		}
-		items = Array.from(byIp.values()).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0));
-	} else {
-		items = Array.from(memIpLogs.values()).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0));
 	}
 
-	const mapped = items.map(r => {
+	const mapped = Array.from(byIp.values()).map(r => {
+		const rule = rulesMap.get(r.ip);
+		const effectiveStatus = rule ? rule.status : (r.status || 'normal');
+		const effectiveNote = (rule && rule.note) || r.note || '';
 		const activeWindowCount = (now - (r.window_start || 0) < cfg.rateWindow) ? (r.window_count || 0) : 0;
 		return {
 			ip: r.ip,
@@ -807,21 +1070,23 @@ async function listAllIps(env, query = '', statusFilter = 'all') {
 			blockedRequests: r.blocked_requests || 0,
 			windowCount: activeWindowCount,
 			windowStart: r.window_start || 0,
-			status: r.status || 'normal',
-			note: r.note || '',
+			status: effectiveStatus,
+			note: effectiveNote,
 			lastPath: r.last_path || '',
+			lastHost: r.last_host || '',
 			lastSeen: r.last_seen || 0,
 			firstSeen: r.first_seen || 0,
-			isLimited: r.status !== 'whitelist' && cfg.rateLimit > 0 && activeWindowCount >= cfg.rateLimit,
+			isLimited: effectiveStatus !== 'whitelist' && cfg.rateLimit > 0 && activeWindowCount >= cfg.rateLimit,
 		};
-	});
+	}).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
 
 	return mapped.filter(item => {
 		if (statusFilter === 'banned' && item.status !== 'banned') return false;
 		if (statusFilter === 'whitelist' && item.status !== 'whitelist') return false;
 		if (statusFilter === 'limited' && !item.isLimited && item.blockedRequests === 0) return false;
-		if (q && !item.ip.toLowerCase().includes(q) && !item.lastPath.toLowerCase().includes(q) && !item.country.toLowerCase().includes(q) && !item.note.toLowerCase().includes(q)) {
-			return false;
+		if (q) {
+			const hay = `${item.ip} ${item.lastPath} ${item.lastHost} ${item.country} ${item.note}`.toLowerCase();
+			if (!hay.includes(q)) return false;
 		}
 		return true;
 	});
@@ -831,17 +1096,19 @@ async function applyIpAction(env, { action, ip, note }) {
 	const now = Math.floor(Date.now() / 1000);
 
 	if (action === 'clear_all') {
-		memIpLogs.clear();
+		const rules = await getAllIpRulesMap(env);
+		for (const key of Array.from(memIpLogs.keys())) {
+			if (!rules.has(key)) memIpLogs.delete(key);
+		}
 		if (env && env.D1) {
 			await ensureD1Tables(env.D1);
 			await env.D1.prepare("DELETE FROM ip_logs WHERE status = 'normal'").run();
 		}
 		if (env && env.KV) {
 			const listed = await env.KV.list({ prefix: KV_RL_PREFIX, limit: 1000 });
-			const keys = (listed && listed.keys) || [];
-			await Promise.all(keys.map(async k => {
-				const rec = await env.KV.get(k.name, 'json').catch(() => null);
-				if (!rec || rec.status === 'normal') await env.KV.delete(k.name);
+			await Promise.all(((listed && listed.keys) || []).map(async k => {
+				const kIp = k.name.slice(KV_RL_PREFIX.length);
+				if (!rules.has(kIp)) await env.KV.delete(k.name).catch(() => {});
 			}));
 		}
 		return { ok: true };
@@ -849,80 +1116,53 @@ async function applyIpAction(env, { action, ip, note }) {
 
 	const cleanIp = String(ip || '').trim().toLowerCase();
 	if (!cleanIp || cleanIp.length > 64) {
-		return { ok: false, error: 'Invalid IP address' };
+		return { ok: false, error: '无效的 IP 地址' };
 	}
-	const cleanNote = String(note || '').slice(0, 120);
-	const statusTs = Date.now();
-
-	if (action === 'delete') {
-		memIpLogs.delete(cleanIp);
-		if (env && env.D1) {
-			await ensureD1Tables(env.D1);
-			await env.D1.prepare('DELETE FROM ip_logs WHERE ip = ?').bind(cleanIp).run();
-		}
-		if (env && env.KV) {
-			await env.KV.delete(KV_RL_PREFIX + cleanIp);
-		}
-		return { ok: true };
-	}
-
-	if (action === 'reset') {
-		const mem = memIpLogs.get(cleanIp);
-		if (mem) {
-			mem.window_count = 0;
-			mem.window_start = now;
-		}
-		if (env && env.D1) {
-			await ensureD1Tables(env.D1);
-			await env.D1.prepare('UPDATE ip_logs SET window_count = 0, window_start = ? WHERE ip = ?').bind(now, cleanIp).run();
-		}
-		if (env && env.KV) {
-			const rec = await env.KV.get(KV_RL_PREFIX + cleanIp, 'json').catch(() => null);
-			if (rec) {
-				rec.window_count = 0;
-				rec.window_start = now;
-				await env.KV.put(KV_RL_PREFIX + cleanIp, JSON.stringify(rec));
-			}
-		}
-		return { ok: true };
-	}
-
-	const statusMap = { ban: 'banned', unban: 'normal', whitelist: 'whitelist' };
-	const newStatus = statusMap[action];
-	if (!newStatus) return { ok: false, error: 'Unsupported action' };
-
-	const existingMem = memIpLogs.get(cleanIp) || {
-		ip: cleanIp, country: '', total_requests: 0, blocked_requests: 0,
-		window_start: now, window_count: 0, status: newStatus, status_updated_at: statusTs,
-		note: cleanNote, last_path: '', last_seen: now, first_seen: now,
-	};
-	existingMem.status = newStatus;
-	existingMem.status_updated_at = statusTs;
-	if (cleanNote) existingMem.note = cleanNote;
-	memIpLogs.set(cleanIp, existingMem);
 
 	try {
-		if (env && env.D1) {
-			await ensureD1Tables(env.D1);
-			await env.D1.prepare(`
-				INSERT INTO ip_logs (ip, country, total_requests, blocked_requests, window_start, window_count, status, note, last_path, last_seen, first_seen)
-				VALUES (?, '', 0, 0, ?, 0, ?, ?, '', ?, ?)
-				ON CONFLICT(ip) DO UPDATE SET
-					status = excluded.status,
-					note = CASE WHEN excluded.note != '' THEN excluded.note ELSE ip_logs.note END
-			`).bind(cleanIp, now, newStatus, cleanNote, now, now).run();
+		if (action === 'delete') {
+			memIpLogs.delete(cleanIp);
+			await setIpRule(env, cleanIp, 'normal');
+			if (env && env.D1) {
+				await ensureD1Tables(env.D1);
+				await env.D1.prepare('DELETE FROM ip_logs WHERE ip = ?').bind(cleanIp).run();
+			}
+			if (env && env.KV) {
+				await env.KV.delete(KV_RL_PREFIX + cleanIp);
+			}
+			return { ok: true };
 		}
-		if (env && env.KV) {
-			const rec = (await env.KV.get(KV_RL_PREFIX + cleanIp, 'json').catch(() => null)) || existingMem;
-			rec.status = newStatus;
-			rec.status_updated_at = statusTs;
-			if (cleanNote) rec.note = cleanNote;
-			await env.KV.put(KV_RL_PREFIX + cleanIp, JSON.stringify(rec));
+
+		if (action === 'reset') {
+			const mem = memIpLogs.get(cleanIp);
+			if (mem) {
+				mem.window_count = 0;
+				mem.window_start = now;
+			}
+			if (env && env.D1) {
+				await ensureD1Tables(env.D1);
+				await env.D1.prepare('UPDATE ip_logs SET window_count = 0, window_start = ? WHERE ip = ?').bind(now, cleanIp).run();
+			}
+			if (env && env.KV) {
+				const rec = await env.KV.get(KV_RL_PREFIX + cleanIp, 'json').catch(() => null);
+				if (rec) {
+					rec.window_count = 0;
+					rec.window_start = now;
+					await env.KV.put(KV_RL_PREFIX + cleanIp, JSON.stringify(rec));
+				}
+			}
+			return { ok: true };
 		}
+
+		const statusMap = { ban: 'banned', unban: 'normal', whitelist: 'whitelist' };
+		const newStatus = statusMap[action];
+		if (!newStatus) return { ok: false, error: '不支持的操作' };
+
+		await setIpRule(env, cleanIp, newStatus, note || '');
+		return { ok: true };
 	} catch (e) {
 		return { ok: false, error: String((e && e.message) || e) };
 	}
-	return { ok: true };
 }
 
 async function listCacheEntries(env, source = 'auto', query = '') {
@@ -960,7 +1200,7 @@ async function listCacheEntries(env, source = 'auto', query = '') {
 	if (wantKv && env && env.KV) {
 		const listed = await env.KV.list({ limit: 500 });
 		for (const k of (listed && listed.keys) || []) {
-			if (k.name.startsWith(KV_RL_PREFIX) || k.name === KV_CFG_KEY) continue;
+			if (isInternalKvKey(k.name)) continue;
 			const m = k.metadata || {};
 			const storedAt = Number(m.stored_at || 0);
 			const ttl = Number(m.ttl || defaultTtl);
@@ -983,6 +1223,7 @@ async function listCacheEntries(env, source = 'auto', query = '') {
 	if (wantR2 && env && env.R2) {
 		const listed = await env.R2.list({ limit: 500, include: ['httpMetadata', 'customMetadata'] });
 		for (const obj of (listed && listed.objects) || []) {
+			if (obj.key.startsWith(R2_SYS_PREFIX)) continue;
 			const cm = obj.customMetadata || {};
 			const storedAt = Number(cm.stored_at || Math.floor(new Date(obj.uploaded).getTime() / 1000) || 0);
 			const ttl = Number(cm.ttl || defaultTtl);
@@ -1019,13 +1260,11 @@ async function deleteCacheEntries(env, payload) {
 	const deleteKeysFromTargets = async (keys) => {
 		const unique = Array.from(new Set(keys.map(k => String(k || '').trim()).filter(Boolean)));
 		for (const k of unique) {
-			if (targets.has('kv') && env && env.KV) {
-				if (!k.startsWith(KV_RL_PREFIX) && k !== KV_CFG_KEY) {
-					await env.KV.delete(k).catch(() => {});
-					deleted.kv += 1;
-				}
+			if (targets.has('kv') && env && env.KV && !isInternalKvKey(k)) {
+				await env.KV.delete(k).catch(() => {});
+				deleted.kv += 1;
 			}
-			if (targets.has('r2') && env && env.R2) {
+			if (targets.has('r2') && env && env.R2 && !k.startsWith(R2_SYS_PREFIX)) {
 				await env.R2.delete(k).catch(() => {});
 				deleted.r2 += 1;
 			}
@@ -1045,14 +1284,14 @@ async function deleteCacheEntries(env, payload) {
 
 	if (mode === 'url') {
 		const raw = String(payload.url || '').trim();
-		if (!raw) return { ok: false, error: 'URL or key is required' };
+		if (!raw) return { ok: false, error: '请输入 URL 或缓存键' };
 		let key = raw;
 		if (!/^[a-f0-9]{64}$/i.test(raw)) {
 			const resolved = resolveTargetUrl(raw);
 			try {
 				key = await sha256Hex(new URL(resolved).href);
 			} catch {
-				return { ok: false, error: 'Invalid URL' };
+				return { ok: false, error: 'URL 格式无效' };
 			}
 		} else {
 			key = raw.toLowerCase();
@@ -1073,6 +1312,7 @@ async function deleteCacheEntries(env, payload) {
 			const defaultTtl = getCacheTtl(env);
 			const listed = await env.R2.list({ limit: 500, include: ['customMetadata'] });
 			for (const obj of (listed && listed.objects) || []) {
+				if (obj.key.startsWith(R2_SYS_PREFIX)) continue;
 				const cm = obj.customMetadata || {};
 				const storedAt = Number(cm.stored_at || 0);
 				const ttl = Number(cm.ttl || defaultTtl);
@@ -1094,7 +1334,7 @@ async function deleteCacheEntries(env, payload) {
 			do {
 				const listed = await env.KV.list({ cursor, limit: 1000 });
 				for (const k of (listed && listed.keys) || []) {
-					if (k.name.startsWith(KV_RL_PREFIX) || k.name === KV_CFG_KEY) continue;
+					if (isInternalKvKey(k.name)) continue;
 					await env.KV.delete(k.name).catch(() => {});
 					deleted.kv += 1;
 				}
@@ -1105,7 +1345,7 @@ async function deleteCacheEntries(env, payload) {
 			let cursor;
 			do {
 				const listed = await env.R2.list({ cursor, limit: 500 });
-				const keys = ((listed && listed.objects) || []).map(o => o.key);
+				const keys = ((listed && listed.objects) || []).map(o => o.key).filter(k => !k.startsWith(R2_SYS_PREFIX));
 				if (keys.length) {
 					await env.R2.delete(keys).catch(() => {});
 					deleted.r2 += keys.length;
@@ -1116,8 +1356,10 @@ async function deleteCacheEntries(env, payload) {
 		return { ok: true, deleted };
 	}
 
-	return { ok: false, error: 'Unsupported delete mode' };
+	return { ok: false, error: '不支持的删除模式' };
 }
+
+// ---------- Admin Router ----------
 
 async function handleAdmin(request, url, env) {
 	const pathname = url.pathname;
@@ -1138,17 +1380,14 @@ async function handleAdmin(request, url, env) {
 	}
 
 	if (!password) {
-		return jsonResponse({ ok: false, error: 'ADMIN_PASSWORD is not configured' }, 503);
+		return jsonResponse({ ok: false, error: 'ADMIN_PASSWORD 未配置' }, 503);
 	}
 
 	if (pathname === '/admin/api/login' && request.method === 'POST') {
 		let body = {};
 		try { body = await request.json(); } catch {}
-		const input = String(body.password || '');
-		const valid = await timingSafeEqualStr(input, password);
-		if (!valid) {
-			return jsonResponse({ ok: false, error: 'Invalid credentials' }, 401);
-		}
+		const valid = await timingSafeEqualStr(String(body.password || ''), password);
+		if (!valid) return jsonResponse({ ok: false, error: '密码错误' }, 401);
 		const token = await createSessionToken(password);
 		const secureFlag = url.protocol === 'https:' ? '; Secure' : '';
 		return jsonResponse({ ok: true }, 200, {
@@ -1168,22 +1407,56 @@ async function handleAdmin(request, url, env) {
 	}
 
 	if (pathname === '/admin/api/overview' && request.method === 'GET') {
-		const cfg = await getRateLimitConfig(env);
-		const ips = await listAllIps(env);
-		let totalRequests = 0;
-		let blockedRequests = 0;
-		let bannedIps = 0;
+		const [cfg, ips, caches, logRes] = await Promise.all([
+			getRateLimitConfig(env),
+			listAllIps(env),
+			listCacheEntries(env, 'auto', ''),
+			listAccessLogs(env, { limit: 200 }),
+		]);
+
+		let totalRequests = 0, blockedRequests = 0, bannedIps = 0;
 		for (const item of ips) {
 			totalRequests += item.totalRequests;
 			blockedRequests += item.blockedRequests;
 			if (item.status === 'banned') bannedIps += 1;
 		}
-		const caches = await listCacheEntries(env, 'auto', '');
+
+		// Build 12-bucket activity chart from recent logs (5-min buckets over last 60 min)
+		const nowSec = Math.floor(Date.now() / 1000);
+		const bucketSize = 300;
+		const buckets = [];
+		for (let i = 11; i >= 0; i--) {
+			const end = nowSec - i * bucketSize;
+			const start = end - bucketSize;
+			buckets.push({ start, end, ok: 0, blocked: 0 });
+		}
+		const resourceCounts = new Map();
+		for (const lg of logRes.items) {
+			for (const b of buckets) {
+				if (lg.ts >= b.start && lg.ts <= b.end) {
+					if (lg.status === 403 || lg.status === 429) b.blocked += 1;
+					else b.ok += 1;
+					break;
+				}
+			}
+			const resKey = lg.target || lg.path || '/';
+			if (lg.type !== 'Asset') {
+				const prev = resourceCounts.get(resKey) || { target: resKey, type: lg.type, count: 0 };
+				prev.count += 1;
+				resourceCounts.set(resKey, prev);
+			}
+		}
+
+		const topResources = Array.from(resourceCounts.values()).sort((a, b) => b.count - a.count).slice(0, 6);
+		const topIps = ips.slice().sort((a, b) => b.totalRequests - a.totalRequests).slice(0, 6);
+		const ruleStorage = (env && env.D1) ? 'D1' : ((env && env.R2) ? 'R2' : ((env && env.KV) ? 'KV' : 'Memory'));
+
 		return jsonResponse({
 			ok: true,
 			yourIp: getClientIp(request),
+			currentHost: url.host,
 			bindings: { kv: !!(env && env.KV), r2: !!(env && env.R2), d1: !!(env && env.D1) },
-			storageMode: (env && env.D1) ? 'D1' : ((env && env.KV) ? 'KV' : 'Memory'),
+			ruleStorage,
 			cacheTtl: getCacheTtl(env),
 			rateLimit: cfg.rateLimit,
 			rateWindow: cfg.rateWindow,
@@ -1193,15 +1466,36 @@ async function handleAdmin(request, url, env) {
 				blockedRequests,
 				bannedIps,
 				cacheCount: caches.length,
+				logCount: logRes.items.length,
 			},
+			chart: buckets,
+			topResources,
+			topIps,
 		});
+	}
+
+	if (pathname === '/admin/api/logs' && request.method === 'GET') {
+		const data = await listAccessLogs(env, {
+			q: url.searchParams.get('q') || '',
+			ip: url.searchParams.get('ip') || '',
+			host: url.searchParams.get('host') || 'all',
+			status: url.searchParams.get('status') || 'all',
+			type: url.searchParams.get('type') || 'all',
+			limit: url.searchParams.get('limit') || '150',
+		});
+		return jsonResponse({ ok: true, ...data });
+	}
+
+	if (pathname === '/admin/api/logs/clear' && request.method === 'POST') {
+		await clearAccessLogs(env);
+		return jsonResponse({ ok: true });
 	}
 
 	if (pathname === '/admin/api/settings' && request.method === 'POST') {
 		let body = {};
 		try { body = await request.json(); } catch {}
 		if (!isFinite(Number(body.rateLimit)) || !isFinite(Number(body.rateWindow))) {
-			return jsonResponse({ ok: false, error: 'Invalid numeric values' }, 400);
+			return jsonResponse({ ok: false, error: '无效的数值' }, 400);
 		}
 		const saved = await saveRateLimitConfig(env, body.rateLimit, body.rateWindow);
 		return jsonResponse({ ok: true, ...saved });
@@ -1239,141 +1533,93 @@ async function handleAdmin(request, url, env) {
 	return jsonResponse({ ok: false, error: 'Not Found' }, 404);
 }
 
-// ---------- Shared Design System CSS ----------
+// ============================================================
+//  PUBLIC FRONTEND (Clean, Minimal, Zero Project Exposure)
+// ============================================================
 
-const BASE_CSS = `
+const PUBLIC_THEME_INIT = `<script>(function(){try{var t=localStorage.getItem('gh_pub_theme');if(!t)t=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>`;
+
+const PUBLIC_CSS = `
 :root {
 	--bg: #fafafa;
 	--surface: #ffffff;
-	--surface-subtle: #f4f4f5;
+	--subtle: #f4f4f5;
 	--border: #e4e4e7;
 	--border-strong: #d4d4d8;
 	--text: #18181b;
-	--text-secondary: #52525b;
-	--text-muted: #71717a;
+	--text-2: #52525b;
+	--muted: #71717a;
 	--accent: #18181b;
 	--accent-fg: #ffffff;
 	--accent-hover: #27272a;
-	--link: #0969da;
 	--ok: #15803d;
 	--ok-bg: #f0fdf4;
-	--ok-border: #bbf7d0;
-	--warn: #b45309;
-	--warn-bg: #fffbeb;
-	--warn-border: #fde68a;
-	--danger: #b91c1c;
-	--danger-bg: #fef2f2;
-	--danger-border: #fecaca;
-	--ring: rgba(24, 24, 27, 0.14);
-	--radius: 8px;
-	--font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-	--font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+	--ok-bd: #bbf7d0;
+	--err: #b91c1c;
+	--err-bg: #fef2f2;
+	--err-bd: #fecaca;
+	--ring: rgba(24,24,27,.12);
+	--font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+	--font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 [data-theme="dark"] {
-	--bg: #0c0d0f;
-	--surface: #131518;
-	--surface-subtle: #1a1d22;
-	--border: #262930;
-	--border-strong: #353942;
-	--text: #ededef;
-	--text-secondary: #a1a1aa;
-	--text-muted: #71717a;
-	--accent: #ededef;
-	--accent-fg: #0c0d0f;
+	--bg: #0b0c0f;
+	--surface: #131519;
+	--subtle: #1a1d24;
+	--border: #252831;
+	--border-strong: #343844;
+	--text: #f4f4f5;
+	--text-2: #a1a1aa;
+	--muted: #71717a;
+	--accent: #f4f4f5;
+	--accent-fg: #0b0c0f;
 	--accent-hover: #d4d4d8;
-	--link: #60a5fa;
 	--ok: #4ade80;
-	--ok-bg: rgba(34, 197, 94, 0.1);
-	--ok-border: rgba(34, 197, 94, 0.25);
-	--warn: #fbbf24;
-	--warn-bg: rgba(245, 158, 11, 0.1);
-	--warn-border: rgba(245, 158, 11, 0.25);
-	--danger: #f87171;
-	--danger-bg: rgba(239, 68, 68, 0.1);
-	--danger-border: rgba(239, 68, 68, 0.25);
-	--ring: rgba(237, 237, 239, 0.18);
+	--ok-bg: rgba(34,197,94,.12);
+	--ok-bd: rgba(34,197,94,.28);
+	--err: #f87171;
+	--err-bg: rgba(239,68,68,.12);
+	--err-bd: rgba(239,68,68,.28);
+	--ring: rgba(244,244,245,.16);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; }
 body {
-	background: var(--bg);
-	color: var(--text);
-	font-family: var(--font-sans);
-	font-size: 14px;
-	line-height: 1.5;
-	-webkit-font-smoothing: antialiased;
+	background: var(--bg); color: var(--text); font-family: var(--font-sans);
+	font-size: 14px; line-height: 1.5; min-height: 100vh;
+	display: flex; flex-direction: column; -webkit-font-smoothing: antialiased;
+	transition: background .18s ease, color .18s ease;
 }
-button, input, select { font-family: inherit; font-size: inherit; color: inherit; }
-a { color: var(--link); text-decoration: none; }
-a:hover { text-decoration: underline; }
+button, input { font-family: inherit; font-size: inherit; color: inherit; }
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+@keyframes pubIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .btn {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 6px;
-	height: 36px;
-	padding: 0 14px;
-	border-radius: var(--radius);
-	border: 1px solid var(--border-strong);
-	background: var(--surface);
-	color: var(--text);
-	font-size: 13px;
-	font-weight: 500;
-	cursor: pointer;
-	white-space: nowrap;
-	transition: background .12s, border-color .12s, color .12s;
+	display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+	height: 36px; padding: 0 14px; border-radius: 8px;
+	border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+	font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; text-decoration: none;
+	transition: background .12s, border-color .12s, transform .08s;
 }
-.btn:hover { background: var(--surface-subtle); border-color: var(--text-muted); }
-.btn:disabled { opacity: .45; cursor: not-allowed; }
-.btn-primary {
-	background: var(--accent);
-	color: var(--accent-fg);
-	border-color: var(--accent);
-}
+.btn:hover { background: var(--subtle); border-color: var(--muted); }
+.btn:active { transform: scale(.98); }
+.btn-primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-.btn-danger {
-	color: var(--danger);
-	border-color: var(--danger-border);
-	background: var(--danger-bg);
-}
-.btn-danger:hover { border-color: var(--danger); }
 .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
 .btn-icon { width: 32px; height: 32px; padding: 0; }
 .input {
-	height: 36px;
-	padding: 0 12px;
-	border-radius: var(--radius);
-	border: 1px solid var(--border-strong);
-	background: var(--surface);
-	color: var(--text);
-	outline: none;
-	transition: border-color .12s, box-shadow .12s;
+	height: 42px; padding: 0 12px; border-radius: 8px;
+	border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+	outline: none; transition: border-color .14s, box-shadow .14s;
 }
 .input:focus { border-color: var(--text); box-shadow: 0 0 0 3px var(--ring); }
-.input::placeholder { color: var(--text-muted); }
+.input::placeholder { color: var(--muted); }
 .toast {
-	position: fixed;
-	bottom: 24px;
-	left: 50%;
-	transform: translateX(-50%) translateY(12px);
-	background: var(--accent);
-	color: var(--accent-fg);
-	padding: 8px 14px;
-	border-radius: 6px;
-	font-size: 13px;
-	font-weight: 500;
-	opacity: 0;
-	pointer-events: none;
-	transition: opacity .16s, transform .16s;
-	z-index: 100;
+	position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(10px);
+	background: var(--accent); color: var(--accent-fg); padding: 8px 14px;
+	border-radius: 7px; font-size: 13px; font-weight: 500; opacity: 0; pointer-events: none;
+	transition: opacity .18s, transform .18s; z-index: 100;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 `;
-
-const THEME_INIT_SCRIPT = `<script>(function(){try{var t=localStorage.getItem('theme');if(!t)t=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>`;
-
-// ---------- Error Page ----------
 
 function renderErrorPage(status, title, message, detail = '', request = null, extraHeaders = {}) {
 	const accept = (request && request.headers.get('Accept')) || '';
@@ -1395,15 +1641,15 @@ function renderErrorPage(status, title, message, detail = '', request = null, ex
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${status} ${escapeHtml(title)}</title>
-${THEME_INIT_SCRIPT}
+${PUBLIC_THEME_INIT}
 <style>
-${BASE_CSS}
-body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-.err-box { width: 100%; max-width: 440px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 28px; }
-.err-code { font-size: 13px; font-weight: 600; color: var(--text-muted); letter-spacing: .04em; margin-bottom: 6px; }
+${PUBLIC_CSS}
+body { align-items: center; justify-content: center; padding: 24px; }
+.err-box { width: 100%; max-width: 440px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 28px; animation: pubIn .2s ease; }
+.err-code { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .06em; margin-bottom: 6px; }
 .err-title { font-size: 18px; font-weight: 600; margin-bottom: 8px; }
-.err-msg { font-size: 13.5px; color: var(--text-secondary); line-height: 1.6; }
-.err-detail { margin-top: 14px; padding: 8px 10px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; color: var(--text-secondary); word-break: break-all; }
+.err-msg { font-size: 13.5px; color: var(--text-2); line-height: 1.6; }
+.err-detail { margin-top: 14px; padding: 8px 10px; background: var(--subtle); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; color: var(--text-2); word-break: break-all; }
 .err-foot { margin-top: 20px; }
 </style>
 </head>
@@ -1423,8 +1669,6 @@ body { display: flex; align-items: center; justify-content: center; padding: 24p
 	});
 }
 
-// ---------- Public Homepage (Clean, Minimal, Zero Project Exposure) ----------
-
 function renderHomePage(host) {
 	const safeHost = escapeHtml(host);
 	return `<!DOCTYPE html>
@@ -1433,71 +1677,61 @@ function renderHomePage(host) {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GitHub Mirror</title>
-${THEME_INIT_SCRIPT}
+${PUBLIC_THEME_INIT}
 <style>
-${BASE_CSS}
-body { display: flex; flex-direction: column; min-height: 100vh; }
+${PUBLIC_CSS}
 .container { width: 100%; max-width: 680px; margin: 0 auto; padding: 0 20px; }
 header { border-bottom: 1px solid var(--border); background: var(--surface); }
 .topbar { height: 52px; display: flex; align-items: center; justify-content: space-between; }
-.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; color: var(--text); letter-spacing: -.01em; }
+.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -.01em; }
 .brand svg { width: 18px; height: 18px; }
 main { flex: 1; padding: 56px 0 64px; }
 .intro { margin-bottom: 24px; }
 .intro h1 { font-size: 22px; font-weight: 600; letter-spacing: -.02em; margin-bottom: 6px; }
-.intro p { font-size: 13.5px; color: var(--text-secondary); }
+.intro p { font-size: 13.5px; color: var(--text-2); }
 .search-bar { display: flex; gap: 8px; }
 .input-wrap { position: relative; flex: 1; display: flex; align-items: center; }
-.input-wrap .input { width: 100%; height: 42px; padding: 0 34px 0 12px; font-size: 13px; }
+.input-wrap .input { width: 100%; padding: 0 34px 0 12px; font-size: 13px; }
 .clear-btn {
-	position: absolute; right: 8px; width: 22px; height: 22px;
-	display: none; align-items: center; justify-content: center;
-	border: none; background: transparent; color: var(--text-muted);
-	border-radius: 4px; cursor: pointer;
+	position: absolute; right: 8px; width: 22px; height: 22px; display: none;
+	align-items: center; justify-content: center; border: none; background: transparent;
+	color: var(--muted); border-radius: 4px; cursor: pointer;
 }
-.clear-btn:hover { color: var(--text); background: var(--surface-subtle); }
+.clear-btn:hover { color: var(--text); background: var(--subtle); }
 .clear-btn.show { display: inline-flex; }
 .search-bar .btn-primary { height: 42px; padding: 0 18px; }
-.quick-row { display: flex; align-items: center; gap: 12px; margin-top: 10px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
-.quick-link { background: none; border: none; padding: 0; color: var(--text-secondary); cursor: pointer; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border-strong); }
+.quick-row { display: flex; align-items: center; gap: 12px; margin-top: 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.quick-link { background: none; border: none; padding: 0; color: var(--text-2); cursor: pointer; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border-strong); transition: color .12s; }
 .quick-link:hover { color: var(--text); text-decoration-color: var(--text); }
-
-.panel { margin-top: 24px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; overflow: hidden; }
-.panel-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); font-size: 12px; color: var(--text-secondary); }
+.panel { margin-top: 24px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; overflow: hidden; animation: pubIn .22s ease; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--subtle); font-size: 12px; color: var(--text-2); }
 .panel-head .repo-tag { font-weight: 600; color: var(--text); }
 .branch-edit { display: inline-flex; align-items: center; gap: 6px; }
 .branch-edit input { width: 84px; height: 24px; padding: 0 7px; font-size: 12px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); color: var(--text); }
 .result-item { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px; }
 .result-item:last-child { border-bottom: none; }
-.result-item.primary { background: var(--surface-subtle); }
+.result-item.primary { background: var(--subtle); }
 .item-meta { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
-.item-label { font-weight: 500; color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
-.item-label svg { width: 14px; height: 14px; color: var(--text-muted); }
-.item-badge { font-size: 11px; color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; background: var(--surface); }
+.item-label { font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+.item-label svg { width: 14px; height: 14px; color: var(--muted); }
+.item-badge { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; background: var(--surface); }
 .item-row { display: flex; gap: 6px; align-items: center; }
-.item-val {
-	flex: 1; min-width: 0; height: 34px; padding: 0 10px;
-	border: 1px solid var(--border); border-radius: 6px;
-	background: var(--bg); color: var(--text); font-size: 12.5px; outline: none;
-}
+.item-val { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 12.5px; outline: none; }
 .item-val:focus { border-color: var(--border-strong); }
 .copy-btn { height: 34px; padding: 0 11px; font-size: 12px; }
-.copy-btn.copied { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
+.copy-btn.copied { color: var(--ok); border-color: var(--ok-bd); background: var(--ok-bg); }
 .open-btn { width: 34px; height: 34px; padding: 0; }
-.err-banner { margin-top: 20px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--danger-border); background: var(--danger-bg); color: var(--danger); font-size: 13px; }
-
+.err-banner { margin-top: 20px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--err-bd); background: var(--err-bg); color: var(--err); font-size: 13px; animation: pubIn .18s ease; }
 .usage { margin-top: 44px; }
-.usage-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--text-muted); margin-bottom: 10px; }
+.usage-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 10px; }
 .snippet-list { border: 1px solid var(--border); background: var(--surface); border-radius: 10px; overflow: hidden; }
 .snippet { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
 .snippet:last-child { border-bottom: none; }
 .snippet-left { min-width: 0; display: flex; align-items: baseline; gap: 12px; flex: 1; }
-.snippet-name { width: 64px; flex-shrink: 0; font-size: 12px; color: var(--text-muted); }
+.snippet-name { width: 58px; flex-shrink: 0; font-size: 12px; color: var(--muted); }
 .snippet-code { font-size: 12.5px; color: var(--text); overflow-x: auto; white-space: nowrap; }
-
-footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; color: var(--text-muted); }
+footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; color: var(--muted); }
 .foot-inner { display: flex; align-items: center; justify-content: space-between; }
-
 @media (max-width: 560px) {
 	main { padding: 32px 0 48px; }
 	.search-bar { flex-direction: column; }
@@ -1513,8 +1747,8 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 			<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M13 8l4 4-4 4"/></svg>
 			<span>${safeHost}</span>
 		</div>
-		<button class="btn btn-icon" id="theme-toggle" title="切换深浅色主题" aria-label="切换主题">
-			<svg id="theme-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+		<button class="btn btn-icon" id="theme-toggle" title="切换主题" aria-label="切换主题">
+			<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
 		</button>
 	</div>
 </header>
@@ -1586,17 +1820,13 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 <script>
 (function() {
 	var $ = function(id) { return document.getElementById(id); };
-	var input = $('gh-input');
-	var clearBtn = $('clear-btn');
-	var output = $('output');
-	var toast = $('toast');
-	var toastTimer = null;
-	var currentParsed = null;
+	var input = $('gh-input'), clearBtn = $('clear-btn'), output = $('output'), toast = $('toast');
+	var toastTimer = null, currentParsed = null;
 
 	var ICONS = {
-		copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
-		check: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
-		ext: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+		copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+		check: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg>',
+		ext: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
 		term: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m4 17 6-6-6-6M12 19h8"/></svg>',
 		file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
 		box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5M12 22V12"/></svg>',
@@ -1627,9 +1857,7 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 		};
 		if (navigator.clipboard && navigator.clipboard.writeText) {
 			navigator.clipboard.writeText(text).then(done, function() { fallbackCopy(text, done); });
-		} else {
-			fallbackCopy(text, done);
-		}
+		} else fallbackCopy(text, done);
 	}
 
 	function fallbackCopy(text, cb) {
@@ -1645,19 +1873,14 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 	function parseInput(raw) {
 		var s = (raw || '').trim();
 		if (!s) return null;
-		s = s.replace(/^git\\s+clone\\s+(?:--\\S+\\s+)*/i, '').trim();
-		s = s.replace(/^["']|["']$/g, '');
-
+		s = s.replace(/^git\\s+clone\\s+(?:--\\S+\\s+)*/i, '').trim().replace(/^["']|["']$/g, '');
 		var ssh = s.match(/^git@github\\.com:([\\w.-]+)\\/([\\w.-]+?)(?:\\.git)?$/);
 		if (ssh) return { type: 'repo', owner: ssh[1], repo: ssh[2], branch: 'main' };
-
 		var m = s.match(/^https?:\\/\\/raw\\.githubusercontent\\.com\\/([\\w.-]+)\\/([\\w.-]+)\\/([^#?]+)$/);
 		if (m) {
 			var parts = m[3].split('/');
-			var br = parts.shift() || 'main';
-			return { type: 'raw', owner: m[1], repo: m[2], branch: br, file: parts.join('/') };
+			return { type: 'raw', owner: m[1], repo: m[2], branch: parts.shift() || 'main', file: parts.join('/') };
 		}
-
 		m = s.match(/^https?:\\/\\/(?:www\\.)?github\\.com\\/([\\w.-]+)\\/([\\w.-]+?)(?:\\.git)?(\\/[^#?]*)?$/);
 		if (m) {
 			var owner = m[1], repo = m[2], rest = m[3] || '';
@@ -1675,19 +1898,15 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 			if (arc) return { type: 'repo', owner: owner, repo: repo, branch: arc[1] };
 			return { type: 'repo', owner: owner, repo: repo, branch: 'main', path: rest };
 		}
-
 		m = s.match(/^https?:\\/\\/(gist\\.github\\.com|gist\\.githubusercontent\\.com)\\/(.+)$/);
 		if (m) return { type: 'direct', rawUrl: s, host: m[1] };
-
 		m = s.match(/^([\\w.-]+)\\/([\\w.-]+?)(?:\\.git)?$/);
 		if (m) return { type: 'repo', owner: m[1], repo: m[2], branch: 'main' };
-
 		return null;
 	}
 
 	function buildItems(p) {
-		var base = 'https://' + location.host;
-		var list = [];
+		var base = 'https://' + location.host, list = [];
 		if (p.type === 'direct') {
 			var directUrl = base + '/' + p.rawUrl;
 			list.push({ primary: true, icon: ICONS.link, label: '镜像链接', value: directUrl, open: directUrl });
@@ -1705,13 +1924,9 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 			list.push({ primary: true, icon: ICONS.box, label: 'Release 附件', badge: p.tag, value: relUrl, open: relUrl });
 			list.push({ icon: ICONS.term, label: 'curl 下载', value: 'curl -fsSLO ' + relUrl });
 		}
-		var cloneCmd = 'git clone ' + base + '/' + o + '/' + r + '.git';
-		var repoUrl = base + '/' + o + '/' + r + (p.path || '');
-		var zipUrl = base + '/' + o + '/' + r + '/archive/refs/heads/' + b + '.zip';
-
-		list.push({ primary: p.type === 'repo', icon: ICONS.term, label: 'Git Clone', value: cloneCmd });
-		list.push({ icon: ICONS.globe, label: '仓库页面', value: repoUrl, open: repoUrl });
-		list.push({ icon: ICONS.box, label: '源码压缩包 (ZIP)', badge: b, value: zipUrl, open: zipUrl });
+		list.push({ primary: p.type === 'repo', icon: ICONS.term, label: 'Git Clone', value: 'git clone ' + base + '/' + o + '/' + r + '.git' });
+		list.push({ icon: ICONS.globe, label: '仓库页面', value: base + '/' + o + '/' + r + (p.path || ''), open: base + '/' + o + '/' + r + (p.path || '') });
+		list.push({ icon: ICONS.box, label: '源码压缩包 (ZIP)', badge: b, value: base + '/' + o + '/' + r + '/archive/refs/heads/' + b + '.zip', open: base + '/' + o + '/' + r + '/archive/refs/heads/' + b + '.zip' });
 		if (p.type !== 'raw') {
 			var rawBase = base + '/raw.githubusercontent.com/' + o + '/' + r + '/' + b + '/README.md';
 			list.push({ icon: ICONS.file, label: 'Raw 文件路径', value: rawBase, open: rawBase });
@@ -1721,45 +1936,31 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 
 	function render(p) {
 		var items = buildItems(p);
-		var headHtml = '';
-		if (p.owner && p.repo) {
-			headHtml = '<div class="panel-head">'
-				+ '<span class="repo-tag mono">' + esc(p.owner + '/' + p.repo) + '</span>'
-				+ '<label class="branch-edit"><span>分支</span><input id="branch-input" class="mono" value="' + esc(p.branch || 'main') + '" spellcheck="false"></label>'
-				+ '</div>';
-		}
-		var rows = items.map(function(item) {
+		var headHtml = (p.owner && p.repo)
+			? '<div class="panel-head"><span class="repo-tag mono">' + esc(p.owner + '/' + p.repo) + '</span><label class="branch-edit"><span>分支</span><input id="branch-input" class="mono" value="' + esc(p.branch || 'main') + '" spellcheck="false"></label></div>'
+			: '';
+		output.innerHTML = '<div class="panel">' + headHtml + items.map(function(item) {
 			return '<div class="result-item' + (item.primary ? ' primary' : '') + '">'
-				+ '<div class="item-meta">'
-				+ '<span class="item-label">' + item.icon + '<span>' + esc(item.label) + '</span></span>'
-				+ (item.badge ? '<span class="item-badge mono">' + esc(item.badge) + '</span>' : '')
-				+ '</div>'
-				+ '<div class="item-row">'
-				+ '<input class="item-val mono" readonly spellcheck="false" value="' + esc(item.value) + '" onclick="this.select()">'
+				+ '<div class="item-meta"><span class="item-label">' + item.icon + '<span>' + esc(item.label) + '</span></span>'
+				+ (item.badge ? '<span class="item-badge mono">' + esc(item.badge) + '</span>' : '') + '</div>'
+				+ '<div class="item-row"><input class="item-val mono" readonly spellcheck="false" value="' + esc(item.value) + '" onclick="this.select()">'
 				+ '<button class="btn copy-btn" data-copy="' + esc(item.value) + '">' + ICONS.copy + '<span>复制</span></button>'
 				+ (item.open ? '<a class="btn open-btn" href="' + esc(item.open) + '" target="_blank" rel="noopener" title="打开">' + ICONS.ext + '</a>' : '')
 				+ '</div></div>';
-		}).join('');
-		output.innerHTML = '<div class="panel">' + headHtml + rows + '</div>';
+		}).join('') + '</div>';
 
 		var brInput = $('branch-input');
-		if (brInput) {
-			brInput.addEventListener('change', function() {
-				if (!currentParsed) return;
-				currentParsed.branch = brInput.value.trim() || 'main';
-				render(currentParsed);
-			});
-		}
+		if (brInput) brInput.addEventListener('change', function() {
+			if (!currentParsed) return;
+			currentParsed.branch = brInput.value.trim() || 'main';
+			render(currentParsed);
+		});
 	}
 
 	function run() {
 		var val = input.value.trim();
 		clearBtn.classList.toggle('show', !!val);
-		if (!val) {
-			output.innerHTML = '';
-			currentParsed = null;
-			return;
-		}
+		if (!val) { output.innerHTML = ''; currentParsed = null; return; }
 		var p = parseInput(val);
 		if (!p) {
 			currentParsed = null;
@@ -1778,21 +1979,15 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 
 	document.addEventListener('click', function(e) {
 		var sample = e.target.closest('.quick-link');
-		if (sample) {
-			input.value = sample.getAttribute('data-sample');
-			run();
-			return;
-		}
+		if (sample) { input.value = sample.getAttribute('data-sample'); run(); return; }
 		var cp = e.target.closest('.copy-btn, .copy-static');
-		if (cp) {
-			copyText(cp.getAttribute('data-copy'), cp.classList.contains('copy-btn') ? cp : null);
-		}
+		if (cp) copyText(cp.getAttribute('data-copy'), cp.classList.contains('copy-btn') ? cp : null);
 	});
 
 	$('theme-toggle').addEventListener('click', function() {
 		var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
 		document.documentElement.setAttribute('data-theme', cur);
-		try { localStorage.setItem('theme', cur); } catch (e) {}
+		try { localStorage.setItem('gh_pub_theme', cur); } catch (e) {}
 	});
 })();
 </script>
@@ -1800,97 +1995,194 @@ footer { border-top: 1px solid var(--border); padding: 18px 0; font-size: 12px; 
 </html>`;
 }
 
-// ---------- Hidden Admin Pages (/admin) ----------
+// ============================================================
+//  STANDALONE ADMIN SPA (/admin) - Independent Design System
+// ============================================================
+
+const ADMIN_THEME_INIT = `<script>(function(){try{var t=localStorage.getItem('gh_adm_theme')||'dark';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>`;
+
+const ADMIN_CSS = `
+:root {
+	--a-bg: #f5f6f8;
+	--a-sidebar: #ffffff;
+	--a-card: #ffffff;
+	--a-card-2: #f9fafb;
+	--a-hover: #f3f4f6;
+	--a-border: #e5e7eb;
+	--a-border-2: #d1d5db;
+	--a-text: #111827;
+	--a-text-2: #4b5563;
+	--a-muted: #6b7280;
+	--a-primary: #2563eb;
+	--a-primary-hover: #1d4ed8;
+	--a-primary-soft: rgba(37, 99, 235, 0.1);
+	--a-ok: #059669;
+	--a-ok-soft: rgba(5, 150, 105, 0.1);
+	--a-ok-bd: rgba(5, 150, 105, 0.25);
+	--a-warn: #d97706;
+	--a-warn-soft: rgba(217, 119, 6, 0.1);
+	--a-warn-bd: rgba(217, 119, 6, 0.28);
+	--a-danger: #dc2626;
+	--a-danger-soft: rgba(220, 38, 38, 0.09);
+	--a-danger-bd: rgba(220, 38, 38, 0.26);
+	--a-shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 12px rgba(0,0,0,.03);
+	--a-shadow-lg: 0 16px 40px rgba(0,0,0,.14);
+	--a-font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+	--a-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+}
+[data-theme="dark"] {
+	--a-bg: #090b10;
+	--a-sidebar: #0e1117;
+	--a-card: #12161f;
+	--a-card-2: #171c27;
+	--a-hover: #1c2230;
+	--a-border: #222938;
+	--a-border-2: #303a4f;
+	--a-text: #f1f5f9;
+	--a-text-2: #94a3b8;
+	--a-muted: #64748b;
+	--a-primary: #3b82f6;
+	--a-primary-hover: #60a5fa;
+	--a-primary-soft: rgba(59, 130, 246, 0.14);
+	--a-ok: #34d399;
+	--a-ok-soft: rgba(52, 211, 153, 0.12);
+	--a-ok-bd: rgba(52, 211, 153, 0.28);
+	--a-warn: #fbbf24;
+	--a-warn-soft: rgba(251, 191, 36, 0.12);
+	--a-warn-bd: rgba(251, 191, 36, 0.28);
+	--a-danger: #f87171;
+	--a-danger-soft: rgba(248, 113, 113, 0.12);
+	--a-danger-bd: rgba(248, 113, 113, 0.28);
+	--a-shadow: 0 1px 2px rgba(0,0,0,.25), 0 6px 18px rgba(0,0,0,.22);
+	--a-shadow-lg: 0 24px 60px rgba(0,0,0,.55);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+	background: var(--a-bg); color: var(--a-text); font-family: var(--a-font);
+	font-size: 13.5px; line-height: 1.5; -webkit-font-smoothing: antialiased;
+	overflow-x: hidden;
+}
+button, input, select { font-family: inherit; font-size: inherit; color: inherit; }
+.mono { font-family: var(--a-mono); font-variant-numeric: tabular-nums; }
+
+@keyframes viewIn {
+	from { opacity: 0; transform: translateY(8px); }
+	to { opacity: 1; transform: translateY(0); }
+}
+@keyframes pulseDot {
+	0%, 100% { opacity: 1; transform: scale(1); }
+	50% { opacity: .45; transform: scale(.82); }
+}
+@keyframes spin {
+	to { transform: rotate(360deg); }
+}
+@keyframes toastIn {
+	from { opacity: 0; transform: translateX(20px) scale(.96); }
+	to { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes modalIn {
+	from { opacity: 0; transform: scale(.95) translateY(6px); }
+	to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+.abtn {
+	display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+	height: 34px; padding: 0 13px; border-radius: 8px;
+	border: 1px solid var(--a-border-2); background: var(--a-card); color: var(--a-text);
+	font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+	transition: background .14s, border-color .14s, transform .08s, color .14s;
+}
+.abtn:hover { background: var(--a-hover); border-color: var(--a-muted); }
+.abtn:active { transform: scale(.97); }
+.abtn:disabled { opacity: .45; cursor: not-allowed; transform: none; }
+.abtn-primary { background: var(--a-primary); color: #fff; border-color: var(--a-primary); }
+.abtn-primary:hover { background: var(--a-primary-hover); border-color: var(--a-primary-hover); }
+.abtn-danger { color: var(--a-danger); border-color: var(--a-danger-bd); background: var(--a-danger-soft); }
+.abtn-danger:hover { border-color: var(--a-danger); background: var(--a-danger); color: #fff; }
+.abtn-ok { color: var(--a-ok); border-color: var(--a-ok-bd); background: var(--a-ok-soft); }
+.abtn-ok:hover { border-color: var(--a-ok); background: var(--a-ok); color: #fff; }
+.abtn-xs { height: 26px; padding: 0 9px; font-size: 11.5px; border-radius: 6px; }
+.ainput, .aselect {
+	height: 34px; padding: 0 11px; border-radius: 8px;
+	border: 1px solid var(--a-border-2); background: var(--a-card-2); color: var(--a-text);
+	font-size: 12.5px; outline: none; transition: border-color .14s, box-shadow .14s;
+}
+.ainput:focus, .aselect:focus { border-color: var(--a-primary); box-shadow: 0 0 0 3px var(--a-primary-soft); }
+.ainput::placeholder { color: var(--a-muted); }
+.aselect { cursor: pointer; }
+`;
 
 function renderAdminUnconfiguredPage() {
 	return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Admin</title>
-${THEME_INIT_SCRIPT}
-<style>
-${BASE_CSS}
-body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-.box { width: 100%; max-width: 420px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 26px; }
-h1 { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
-p { font-size: 13px; color: var(--text-secondary); line-height: 1.6; }
-code { background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-family: var(--font-mono); font-size: 12px; }
-</style>
-</head>
-<body>
+<html lang="zh-CN"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Admin Setup</title>
+${ADMIN_THEME_INIT}
+<style>${ADMIN_CSS}
+body { display:flex; align-items:center; justify-content:center; padding:24px; }
+.box { width:100%; max-width:420px; background:var(--a-card); border:1px solid var(--a-border); border-radius:14px; padding:28px; box-shadow:var(--a-shadow); animation:viewIn .25s ease; }
+h1 { font-size:17px; font-weight:600; margin-bottom:8px; }
+p { color:var(--a-text-2); line-height:1.65; }
+code { background:var(--a-card-2); border:1px solid var(--a-border); border-radius:5px; padding:1px 6px; font-family:var(--a-mono); font-size:12px; color:var(--a-primary); }
+</style></head><body>
 <div class="box">
-	<h1>后台未启用</h1>
-	<p>请先在环境变量中配置 <code>ADMIN_PASSWORD</code> 后再访问管理后台。</p>
+	<h1>后台未配置密码</h1>
+	<p>请在 Cloudflare Pages 环境变量中设置 <code>ADMIN_PASSWORD</code> 并重新部署后再访问 <code>/admin</code>。</p>
 </div>
-</body>
-</html>`;
+</body></html>`;
 }
 
 function renderAdminLoginPage() {
 	return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Sign In</title>
-${THEME_INIT_SCRIPT}
-<style>
-${BASE_CSS}
-body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-.login-card { width: 100%; max-width: 360px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 26px; }
-.login-card h1 { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
-.login-card p { font-size: 12.5px; color: var(--text-muted); margin-bottom: 18px; }
-.field { display: flex; flex-direction: column; gap: 10px; }
-.field .input, .field .btn { width: 100%; height: 38px; }
-.err { margin-top: 10px; font-size: 12.5px; color: var(--danger); min-height: 18px; }
-</style>
-</head>
-<body>
-<form class="login-card" id="login-form">
-	<h1>管理后台</h1>
-	<p>请输入管理员密码继续</p>
-	<div class="field">
-		<input id="pwd" type="password" class="input" placeholder="Password" autocomplete="current-password" required autofocus>
-		<button type="submit" class="btn btn-primary" id="submit-btn">登录</button>
+<html lang="zh-CN"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Console Sign In</title>
+${ADMIN_THEME_INIT}
+<style>${ADMIN_CSS}
+body { display:flex; align-items:center; justify-content:center; padding:24px; }
+.login-shell { width:100%; max-width:380px; background:var(--a-card); border:1px solid var(--a-border); border-radius:16px; padding:32px; box-shadow:var(--a-shadow-lg); animation:modalIn .28s cubic-bezier(.16,1,.3,1); }
+.login-logo { width:38px; height:38px; border-radius:10px; background:var(--a-primary-soft); color:var(--a-primary); display:flex; align-items:center; justify-content:center; margin-bottom:16px; }
+h1 { font-size:18px; font-weight:600; margin-bottom:4px; }
+p { font-size:13px; color:var(--a-muted); margin-bottom:22px; }
+.form-stack { display:flex; flex-direction:column; gap:12px; }
+.form-stack .ainput, .form-stack .abtn { width:100%; height:40px; font-size:13.5px; }
+.err { margin-top:12px; font-size:12.5px; color:var(--a-danger); min-height:18px; }
+</style></head><body>
+<form class="login-shell" id="login-form">
+	<div class="login-logo">
+		<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+	</div>
+	<h1>控制面板登录</h1>
+	<p>输入管理员凭据以进入独立控制台</p>
+	<div class="form-stack">
+		<input id="pwd" type="password" class="ainput" placeholder="管理员密码" autocomplete="current-password" required autofocus>
+		<button type="submit" class="abtn abtn-primary" id="submit-btn">进入控制台</button>
 	</div>
 	<div class="err" id="err"></div>
 </form>
 <script>
 (function() {
-	var form = document.getElementById('login-form');
-	var pwd = document.getElementById('pwd');
-	var err = document.getElementById('err');
-	var btn = document.getElementById('submit-btn');
+	var form = document.getElementById('login-form'), pwd = document.getElementById('pwd'), err = document.getElementById('err'), btn = document.getElementById('submit-btn');
 	form.addEventListener('submit', function(e) {
 		e.preventDefault();
 		err.textContent = '';
 		btn.disabled = true;
+		btn.textContent = '验证中...';
 		fetch('/admin/api/login', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ password: pwd.value })
 		}).then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
 		.then(function(res) {
-			if (res.ok && res.data.ok) {
-				location.reload();
-			} else {
-				err.textContent = '密码错误，请重试';
-				pwd.select();
-				btn.disabled = false;
-			}
+			if (res.ok && res.data.ok) location.reload();
+			else { err.textContent = '密码错误，请重试'; pwd.select(); btn.disabled = false; btn.textContent = '进入控制台'; }
 		}).catch(function() {
-			err.textContent = '请求失败';
-			btn.disabled = false;
+			err.textContent = '网络请求失败'; btn.disabled = false; btn.textContent = '进入控制台';
 		});
 	});
 })();
 </script>
-</body>
-</html>`;
+</body></html>`;
 }
 
 function renderAdminDashboardPage() {
@@ -1900,212 +2192,599 @@ function renderAdminDashboardPage() {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>Control Panel</title>
-${THEME_INIT_SCRIPT}
+<title>Console</title>
+${ADMIN_THEME_INIT}
 <style>
-${BASE_CSS}
-.wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
-header { border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; z-index: 20; }
-.nav { height: 52px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.nav-left { display: flex; align-items: center; gap: 12px; }
-.nav-title { font-size: 14px; font-weight: 600; }
-.pills { display: flex; gap: 6px; }
-.pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-muted); background: var(--surface-subtle); }
-.pill.on { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
-.nav-right { display: flex; align-items: center; gap: 8px; }
+${ADMIN_CSS}
+.app { display: flex; min-height: 100vh; }
 
-main { padding: 24px 0 60px; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
-.stat { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 14px 16px; }
-.stat-label { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
-.stat-val { font-size: 22px; font-weight: 600; letter-spacing: -.02em; }
-.notice { margin-bottom: 16px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--warn); font-size: 12.5px; display: none; }
-
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
-.tab {
-	padding: 8px 14px; background: none; border: none; border-bottom: 2px solid transparent;
-	color: var(--text-secondary); font-size: 13px; font-weight: 500; cursor: pointer; margin-bottom: -1px;
+/* Sidebar */
+.sidebar {
+	width: 240px; flex-shrink: 0; background: var(--a-sidebar);
+	border-right: 1px solid var(--a-border); display: flex; flex-direction: column;
+	position: sticky; top: 0; height: 100vh; z-index: 30;
+	transition: transform .24s cubic-bezier(.16,1,.3,1);
 }
-.tab.active { color: var(--text); border-bottom-color: var(--text); }
+.sb-head { height: 58px; padding: 0 18px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--a-border); }
+.sb-logo { width: 28px; height: 28px; border-radius: 8px; background: var(--a-primary); color: #fff; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.sb-title { font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+.sb-sub { font-size: 11px; color: var(--a-muted); }
+.sb-nav { padding: 14px 10px; flex: 1; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+.nav-item {
+	display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+	border-radius: 8px; border: none; background: transparent; color: var(--a-text-2);
+	font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; width: 100%;
+	transition: background .14s, color .14s, transform .08s;
+}
+.nav-item svg { width: 16px; height: 16px; flex-shrink: 0; opacity: .75; }
+.nav-item:hover { background: var(--a-hover); color: var(--a-text); }
+.nav-item.active { background: var(--a-primary-soft); color: var(--a-primary); }
+.nav-item.active svg { opacity: 1; }
+.nav-badge { margin-left: auto; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--a-card-2); border: 1px solid var(--a-border); color: var(--a-muted); }
+.nav-item.active .nav-badge { background: var(--a-primary); color: #fff; border-color: transparent; }
 
+.sb-foot { padding: 14px; border-top: 1px solid var(--a-border); display: flex; flex-direction: column; gap: 10px; }
+.sys-box { padding: 10px 12px; border-radius: 9px; background: var(--a-card-2); border: 1px solid var(--a-border); font-size: 11.5px; display: flex; flex-direction: column; gap: 6px; }
+.sys-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.sys-pills { display: flex; gap: 4px; }
+.sp { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--a-border); color: var(--a-muted); }
+.sp.on { color: var(--a-ok); border-color: var(--a-ok-bd); background: var(--a-ok-soft); }
+.sb-actions { display: flex; gap: 6px; }
+.sb-actions .abtn { flex: 1; height: 30px; font-size: 12px; }
+
+/* Main area */
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+	height: 58px; padding: 0 24px; background: var(--a-sidebar); border-bottom: 1px solid var(--a-border);
+	display: flex; align-items: center; justify-content: space-between; gap: 12px;
+	position: sticky; top: 0; z-index: 20;
+}
+.tb-left { display: flex; align-items: center; gap: 12px; }
+.menu-btn { display: none; }
+.page-title { font-size: 15px; font-weight: 600; }
+.tb-right { display: flex; align-items: center; gap: 8px; }
+.live-pill {
+	display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px;
+	border-radius: 999px; border: 1px solid var(--a-border-2); background: var(--a-card);
+	font-size: 12px; color: var(--a-text-2); cursor: pointer; transition: all .15s;
+}
+.live-pill.on { border-color: var(--a-ok-bd); background: var(--a-ok-soft); color: var(--a-ok); }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--a-muted); }
+.live-pill.on .live-dot { background: var(--a-ok); animation: pulseDot 1.6s infinite; }
+
+.content { padding: 24px; max-width: 1360px; width: 100%; margin: 0 auto; }
+.view { display: none; animation: viewIn .24s cubic-bezier(.16,1,.3,1); }
+.view.active { display: block; }
+
+/* Alert banner */
+.alert-bar {
+	margin-bottom: 18px; padding: 11px 14px; border-radius: 10px;
+	border: 1px solid var(--a-warn-bd); background: var(--a-warn-soft); color: var(--a-warn);
+	font-size: 12.5px; display: none; align-items: center; gap: 10px;
+}
+
+/* KPI Grid */
+.kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 18px; }
+.kpi {
+	background: var(--a-card); border: 1px solid var(--a-border); border-radius: 12px;
+	padding: 16px 18px; box-shadow: var(--a-shadow);
+	transition: transform .16s ease, border-color .16s ease;
+}
+.kpi:hover { transform: translateY(-2px); border-color: var(--a-border-2); }
+.kpi-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.kpi-label { font-size: 12px; color: var(--a-muted); font-weight: 500; }
+.kpi-ico { width: 28px; height: 28px; border-radius: 8px; display: flex; align-items: center; justify-content: center; }
+.kpi-val { font-size: 26px; font-weight: 700; letter-spacing: -.03em; line-height: 1.2; }
+.kpi-sub { font-size: 11.5px; color: var(--a-muted); margin-top: 4px; }
+
+/* Cards & Grid */
+.grid-2 { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; margin-bottom: 18px; }
+.grid-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
+.panel {
+	background: var(--a-card); border: 1px solid var(--a-border); border-radius: 12px;
+	box-shadow: var(--a-shadow); overflow: hidden; margin-bottom: 16px;
+}
+.panel-hd {
+	padding: 13px 16px; border-bottom: 1px solid var(--a-border);
+	display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.panel-title { font-size: 13.5px; font-weight: 600; }
+.panel-bd { padding: 16px; }
+
+/* Chart */
+.chart-box { height: 180px; display: flex; align-items: flex-end; gap: 8px; padding-top: 12px; }
+.bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; }
+.bar-stack { width: 100%; max-width: 28px; display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; height: 136px; }
+.bar-seg { width: 100%; border-radius: 4px; transition: height .45s cubic-bezier(.16,1,.3,1); min-height: 0; }
+.bar-ok { background: var(--a-primary); }
+.bar-blk { background: var(--a-danger); }
+.bar-lbl { font-size: 10.5px; color: var(--a-muted); }
+
+/* Rank list */
+.rank-list { display: flex; flex-direction: column; }
+.rank-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 16px; border-bottom: 1px solid var(--a-border); transition: background .12s; }
+.rank-item:last-child { border-bottom: none; }
+.rank-item:hover { background: var(--a-hover); }
+.rank-left { min-width: 0; display: flex; align-items: center; gap: 8px; flex: 1; }
+.rank-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.rank-val { font-size: 12px; font-weight: 600; color: var(--a-text-2); white-space: nowrap; }
+
+/* Toolbar */
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-.toolbar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.card { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 14px; margin-bottom: 14px; }
-.card-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.card-label { font-size: 12.5px; color: var(--text-secondary); font-weight: 500; }
-.input-sm { height: 32px; font-size: 12.5px; padding: 0 10px; }
-select.input { height: 32px; font-size: 12.5px; padding: 0 8px; cursor: pointer; }
-.chk-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; }
+.tb-grp { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
-.table-wrap { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; overflow-x: auto; }
+/* Tables - Zero Awkward Wrapping */
+.table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; text-align: left; }
-th { padding: 9px 12px; font-size: 11.5px; font-weight: 600; color: var(--text-muted); background: var(--surface-subtle); border-bottom: 1px solid var(--border); white-space: nowrap; }
-td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-tr:last-child td { border-bottom: none; }
-tr:hover td { background: var(--surface-subtle); }
-.empty { padding: 36px; text-align: center; color: var(--text-muted); font-size: 13px; }
-.trunc { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
-.tag { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 500; border: 1px solid var(--border); }
-.tag-normal { color: var(--text-secondary); background: var(--surface-subtle); }
-.tag-banned { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
-.tag-whitelist { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
-.tag-limited { color: var(--warn); border-color: var(--warn-border); background: var(--warn-bg); }
-.actions { display: flex; gap: 4px; flex-wrap: nowrap; }
+th {
+	padding: 10px 14px; font-size: 11.5px; font-weight: 600; color: var(--a-muted);
+	background: var(--a-card-2); border-bottom: 1px solid var(--a-border); white-space: nowrap;
+}
+td { padding: 10px 14px; border-bottom: 1px solid var(--a-border); vertical-align: middle; white-space: nowrap; }
+tbody tr { transition: background .12s; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover td { background: var(--a-hover); }
+.cell-url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.cell-ip { cursor: pointer; color: var(--a-primary); font-weight: 500; }
+.cell-ip:hover { text-decoration: underline; }
+.empty-cell { padding: 42px 16px; text-align: center; color: var(--a-muted); font-size: 13px; }
 
-@media (max-width: 760px) {
-	.stats { grid-template-columns: repeat(2, 1fr); }
+/* Badges */
+.badge {
+	display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+	border-radius: 999px; font-size: 11px; font-weight: 500; white-space: nowrap;
+	border: 1px solid var(--a-border); background: var(--a-card-2); color: var(--a-text-2);
+}
+.b-ok { color: var(--a-ok); border-color: var(--a-ok-bd); background: var(--a-ok-soft); }
+.b-danger { color: var(--a-danger); border-color: var(--a-danger-bd); background: var(--a-danger-soft); }
+.b-warn { color: var(--a-warn); border-color: var(--a-warn-bd); background: var(--a-warn-soft); }
+.b-blue { color: var(--a-primary); border-color: rgba(59,130,246,.28); background: var(--a-primary-soft); }
+.acts { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+
+/* Drawer */
+.drawer-mask {
+	position: fixed; inset: 0; background: rgba(0,0,0,.45); backdrop-filter: blur(3px);
+	opacity: 0; pointer-events: none; transition: opacity .22s ease; z-index: 60;
+}
+.drawer-mask.open { opacity: 1; pointer-events: auto; }
+.drawer {
+	position: fixed; top: 0; right: 0; bottom: 0; width: 560px; max-width: 94vw;
+	background: var(--a-sidebar); border-left: 1px solid var(--a-border);
+	box-shadow: var(--a-shadow-lg); z-index: 65; display: flex; flex-direction: column;
+	transform: translateX(100%); transition: transform .26s cubic-bezier(.16,1,.3,1);
+}
+.drawer.open { transform: translateX(0); }
+.drawer-hd { padding: 16px 20px; border-bottom: 1px solid var(--a-border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.drawer-bd { padding: 18px 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px; }
+.log-card { padding: 10px 12px; border: 1px solid var(--a-border); border-radius: 9px; background: var(--a-card); display: flex; flex-direction: column; gap: 5px; }
+.log-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.log-card-url { font-size: 12px; word-break: break-all; color: var(--a-text); }
+
+/* Custom Modal */
+.modal-mask {
+	position: fixed; inset: 0; background: rgba(0,0,0,.5); backdrop-filter: blur(3px);
+	display: none; align-items: center; justify-content: center; padding: 20px; z-index: 80;
+}
+.modal-mask.open { display: flex; }
+.modal-box {
+	width: 100%; max-width: 400px; background: var(--a-card); border: 1px solid var(--a-border);
+	border-radius: 14px; padding: 22px; box-shadow: var(--a-shadow-lg); animation: modalIn .2s ease;
+}
+.modal-title { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+.modal-desc { font-size: 13px; color: var(--a-text-2); line-height: 1.6; margin-bottom: 18px; }
+.modal-acts { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Toasts */
+.toast-stack { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 90; pointer-events: none; }
+.t-item {
+	background: var(--a-card); border: 1px solid var(--a-border-2); color: var(--a-text);
+	padding: 10px 14px; border-radius: 10px; font-size: 12.5px; font-weight: 500;
+	box-shadow: var(--a-shadow-lg); display: flex; align-items: center; gap: 8px;
+	animation: toastIn .22s cubic-bezier(.16,1,.3,1);
+}
+.t-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--a-ok); flex-shrink: 0; }
+.t-item.err .t-dot { background: var(--a-danger); }
+
+.chk-lbl { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--a-text-2); cursor: pointer; }
+.spin { animation: spin .7s linear infinite; }
+
+@media (max-width: 960px) {
+	.kpi-grid { grid-template-columns: repeat(2, 1fr); }
+	.grid-2, .grid-eq { grid-template-columns: 1fr; }
+	.sidebar { position: fixed; left: 0; top: 0; bottom: 0; transform: translateX(-100%); }
+	.sidebar.open { transform: translateX(0); }
+	.menu-btn { display: inline-flex; }
+	.content { padding: 16px; }
 }
 </style>
 </head>
 <body>
-<header>
-	<div class="wrap nav">
-		<div class="nav-left">
-			<span class="nav-title">Control Panel</span>
-			<div class="pills" id="binding-pills"></div>
+<div class="app">
+	<aside class="sidebar" id="sidebar">
+		<div class="sb-head">
+			<div class="sb-logo">
+				<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+			</div>
+			<div>
+				<div class="sb-title">Control Panel</div>
+				<div class="sb-sub mono" id="sb-host">-</div>
+			</div>
 		</div>
-		<div class="nav-right">
-			<span class="pill mono" id="your-ip-pill" title="当前访问 IP"></span>
-			<button class="btn btn-sm" id="refresh-btn">刷新</button>
-			<button class="btn btn-sm" id="theme-btn">主题</button>
-			<button class="btn btn-sm" id="logout-btn">退出</button>
+
+		<nav class="sb-nav">
+			<button class="nav-item active" data-view="overview">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+				<span>运行总览</span>
+			</button>
+			<button class="nav-item" data-view="logs">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+				<span>访问日志</span>
+				<span class="nav-badge mono" id="nb-logs">0</span>
+			</button>
+			<button class="nav-item" data-view="ips">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+				<span>IP 与限流</span>
+				<span class="nav-badge mono" id="nb-ips">0</span>
+			</button>
+			<button class="nav-item" data-view="cache">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+				<span>缓存管理</span>
+				<span class="nav-badge mono" id="nb-cache">0</span>
+			</button>
+		</nav>
+
+		<div class="sb-foot">
+			<div class="sys-box">
+				<div class="sys-row">
+					<span style="color:var(--a-muted)">存储绑定</span>
+					<div class="sys-pills" id="sys-pills"></div>
+				</div>
+				<div class="sys-row">
+					<span style="color:var(--a-muted)">封禁同步</span>
+					<span class="mono" id="sys-sync" style="font-weight:600">-</span>
+				</div>
+				<div class="sys-row">
+					<span style="color:var(--a-muted)">当前 IP</span>
+					<span class="mono" id="sys-ip" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="">-</span>
+				</div>
+			</div>
+			<div class="sb-actions">
+				<button class="abtn" id="theme-btn">切换主题</button>
+				<button class="abtn" id="logout-btn">退出登录</button>
+			</div>
+		</div>
+	</aside>
+
+	<div class="main">
+		<header class="topbar">
+			<div class="tb-left">
+				<button class="abtn menu-btn" id="menu-btn" style="width:34px;padding:0">
+					<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
+				</button>
+				<h1 class="page-title" id="page-title">运行总览</h1>
+			</div>
+			<div class="tb-right">
+				<button class="live-pill" id="live-btn" title="每 5 秒自动刷新">
+					<span class="live-dot"></span>
+					<span>实时刷新</span>
+				</button>
+				<button class="abtn" id="refresh-btn">
+					<svg id="ref-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+					<span>刷新</span>
+				</button>
+			</div>
+		</header>
+
+		<div class="content">
+			<div class="alert-bar" id="storage-alert"></div>
+
+			<!-- VIEW 1: OVERVIEW -->
+			<section class="view active" id="view-overview">
+				<div class="kpi-grid">
+					<div class="kpi">
+						<div class="kpi-top">
+							<span class="kpi-label">累计访问请求</span>
+							<div class="kpi-ico" style="background:var(--a-primary-soft);color:var(--a-primary)">
+								<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+							</div>
+						</div>
+						<div class="kpi-val mono" id="k-req">-</div>
+						<div class="kpi-sub">全部边缘域名汇总</div>
+					</div>
+					<div class="kpi">
+						<div class="kpi-top">
+							<span class="kpi-label">独立访客 IP</span>
+							<div class="kpi-ico" style="background:var(--a-ok-soft);color:var(--a-ok)">
+								<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+							</div>
+						</div>
+						<div class="kpi-val mono" id="k-ips">-</div>
+						<div class="kpi-sub" id="k-banned-sub">封禁 0 个 IP</div>
+					</div>
+					<div class="kpi">
+						<div class="kpi-top">
+							<span class="kpi-label">拦截 / 限流次数</span>
+							<div class="kpi-ico" style="background:var(--a-danger-soft);color:var(--a-danger)">
+								<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 14.14 14.14"/></svg>
+							</div>
+						</div>
+						<div class="kpi-val mono" id="k-blk">-</div>
+						<div class="kpi-sub" id="k-limit-sub">限流策略: 20 次 / 60s</div>
+					</div>
+					<div class="kpi">
+						<div class="kpi-top">
+							<span class="kpi-label">已缓存对象</span>
+							<div class="kpi-ico" style="background:var(--a-warn-soft);color:var(--a-warn)">
+								<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+							</div>
+						</div>
+						<div class="kpi-val mono" id="k-cache">-</div>
+						<div class="kpi-sub" id="k-ttl-sub">TTL: 3600s</div>
+					</div>
+				</div>
+
+				<div class="grid-2">
+					<div class="panel" style="margin-bottom:0">
+						<div class="panel-hd">
+							<span class="panel-title">近 1 小时请求趋势（5 分钟粒度）</span>
+							<div style="display:flex;gap:12px;font-size:11.5px;color:var(--a-muted)">
+								<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:8px;height:8px;border-radius:2px;background:var(--a-primary);display:inline-block"></i>正常</span>
+								<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:8px;height:8px;border-radius:2px;background:var(--a-danger);display:inline-block"></i>拦截</span>
+							</div>
+						</div>
+						<div class="panel-bd">
+							<div class="chart-box" id="chart-box"></div>
+						</div>
+					</div>
+					<div class="panel" style="margin-bottom:0">
+						<div class="panel-hd">
+							<span class="panel-title">热门访问资源</span>
+							<button class="abtn abtn-xs" data-goto="logs">查看全部日志 →</button>
+						</div>
+						<div class="rank-list" id="top-res-list"></div>
+					</div>
+				</div>
+
+				<div class="panel" style="margin-top:16px">
+					<div class="panel-hd">
+						<span class="panel-title">高频活跃 IP（点击 IP 查看访问明细）</span>
+						<button class="abtn abtn-xs" data-goto="ips">进入 IP 管理 →</button>
+					</div>
+					<div class="rank-list" id="top-ip-list"></div>
+				</div>
+			</section>
+
+			<!-- VIEW 2: ACCESS LOGS -->
+			<section class="view" id="view-logs">
+				<div class="toolbar">
+					<div class="tb-grp">
+						<input id="log-q" class="ainput" style="width:240px" placeholder="搜索 IP / GitHub 链接 / 客户端">
+						<select id="log-host" class="aselect"><option value="all">全部域名</option></select>
+						<select id="log-type" class="aselect">
+							<option value="all">全部资源类型</option>
+							<option value="Git">Git Clone</option>
+							<option value="Raw">Raw 文件</option>
+							<option value="Release">Release 附件</option>
+							<option value="Archive">ZIP 压缩包</option>
+							<option value="Page">网页浏览</option>
+							<option value="API">GitHub API</option>
+							<option value="Home">首页</option>
+						</select>
+						<select id="log-status" class="aselect">
+							<option value="all">全部状态</option>
+							<option value="200">200 正常</option>
+							<option value="blocked">403 / 429 已拦截</option>
+							<option value="403">403 封禁</option>
+							<option value="429">429 限流</option>
+						</select>
+					</div>
+					<div class="tb-grp">
+						<button class="abtn abtn-danger" id="clear-logs-btn">清空访问日志</button>
+					</div>
+				</div>
+
+				<div class="panel">
+					<div class="table-wrap">
+						<table>
+							<thead>
+								<tr>
+									<th>时间</th>
+									<th>访问者 IP</th>
+									<th>入口域名</th>
+									<th>客户端</th>
+									<th>类型</th>
+									<th>访问的资源 (Target URL)</th>
+									<th>状态</th>
+									<th>缓存</th>
+									<th>快捷操作</th>
+								</tr>
+							</thead>
+							<tbody id="log-tbody"><tr><td colspan="9" class="empty-cell">加载中...</td></tr></tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<!-- VIEW 3: IP & RATE LIMIT -->
+			<section class="view" id="view-ips">
+				<div class="grid-eq">
+					<div class="panel" style="margin-bottom:0">
+						<div class="panel-hd"><span class="panel-title">限流阈值设置</span></div>
+						<div class="panel-bd" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+							<span style="font-size:12.5px;color:var(--a-text-2)">单 IP 允许</span>
+							<input id="cfg-limit" type="number" min="0" max="10000" class="ainput mono" style="width:82px" value="20">
+							<span style="font-size:12.5px;color:var(--a-text-2)">次 /</span>
+							<input id="cfg-window" type="number" min="10" max="3600" class="ainput mono" style="width:78px" value="60">
+							<span style="font-size:12.5px;color:var(--a-text-2)">秒 (0=关闭)</span>
+							<button class="abtn abtn-primary" id="save-cfg-btn" style="margin-left:auto">保存策略</button>
+						</div>
+					</div>
+					<div class="panel" style="margin-bottom:0">
+						<div class="panel-hd"><span class="panel-title">手动添加 IP 规则</span></div>
+						<div class="panel-bd" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+							<input id="manual-ip" class="ainput mono" style="flex:1;min-width:160px" placeholder="输入 IPv4 或 IPv6">
+							<input id="manual-note" class="ainput" style="width:120px" placeholder="备注(可选)">
+							<button class="abtn abtn-danger" id="manual-ban-btn">封禁</button>
+							<button class="abtn abtn-ok" id="manual-wl-btn">白名单</button>
+						</div>
+					</div>
+				</div>
+
+				<div class="toolbar">
+					<div class="tb-grp">
+						<input id="ip-q" class="ainput" style="width:240px" placeholder="搜索 IP / 地区 / 域名 / 路径">
+						<select id="ip-status" class="aselect">
+							<option value="all">全部状态</option>
+							<option value="banned">已封禁</option>
+							<option value="limited">已触发限流</option>
+							<option value="whitelist">白名单</option>
+						</select>
+					</div>
+					<div class="tb-grp">
+						<button class="abtn" id="clear-ips-btn">清理普通 IP 统计</button>
+					</div>
+				</div>
+
+				<div class="panel">
+					<div class="table-wrap">
+						<table>
+							<thead>
+								<tr>
+									<th>IP (点击查明细)</th>
+									<th>地区</th>
+									<th>最近入口</th>
+									<th>当前窗口</th>
+									<th>总请求</th>
+									<th>拦截</th>
+									<th>最近活跃</th>
+									<th>状态</th>
+									<th>操作</th>
+								</tr>
+							</thead>
+							<tbody id="ip-tbody"><tr><td colspan="9" class="empty-cell">加载中...</td></tr></tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<!-- VIEW 4: CACHE MANAGER -->
+			<section class="view" id="view-cache">
+				<div class="panel">
+					<div class="panel-hd"><span class="panel-title">按 URL 或 Key 指定删除缓存</span></div>
+					<div class="panel-bd" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+						<input id="del-url-input" class="ainput mono" style="flex:1;min-width:260px" placeholder="粘贴 GitHub URL 或 64 位 SHA-256 缓存键">
+						<label class="chk-lbl"><input type="checkbox" class="del-target" value="kv" checked> KV</label>
+						<label class="chk-lbl"><input type="checkbox" class="del-target" value="r2" checked> R2</label>
+						<label class="chk-lbl"><input type="checkbox" class="del-target" value="d1" checked> D1</label>
+						<button class="abtn abtn-danger" id="del-url-btn">立即删除</button>
+					</div>
+				</div>
+
+				<div class="toolbar">
+					<div class="tb-grp">
+						<input id="cache-q" class="ainput" style="width:240px" placeholder="搜索 URL / Key / 类型">
+						<select id="cache-source" class="aselect">
+							<option value="auto">自动数据源</option>
+							<option value="d1">仅 D1 索引</option>
+							<option value="kv">仅 KV</option>
+							<option value="r2">仅 R2</option>
+						</select>
+					</div>
+					<div class="tb-grp">
+						<button class="abtn abtn-danger" id="del-selected-btn" disabled>删除选中</button>
+						<button class="abtn" id="prune-expired-btn">清理过期</button>
+						<button class="abtn abtn-danger" data-purge="kv">清空 KV</button>
+						<button class="abtn abtn-danger" data-purge="r2">清空 R2</button>
+						<button class="abtn abtn-danger" data-purge="d1">清空 D1</button>
+					</div>
+				</div>
+
+				<div class="panel">
+					<div class="table-wrap">
+						<table>
+							<thead>
+								<tr>
+									<th style="width:36px"><input type="checkbox" id="chk-all"></th>
+									<th>资源 URL / 缓存键</th>
+									<th>存储</th>
+									<th>内容类型</th>
+									<th>大小</th>
+									<th>过期状态</th>
+									<th>操作</th>
+								</tr>
+							</thead>
+							<tbody id="cache-tbody"><tr><td colspan="7" class="empty-cell">加载中...</td></tr></tbody>
+						</table>
+					</div>
+				</div>
+			</section>
 		</div>
 	</div>
-</header>
+</div>
 
-<main class="wrap">
-	<div class="notice" id="mem-notice">当前未绑定 D1 或 KV，封禁与限流仅在单边缘节点内存中临时生效，无法跨节点同步；请绑定 D1 数据库以实现全局实时封禁。</div>
-
-	<section class="stats">
-		<div class="stat"><div class="stat-label">累计代理请求</div><div class="stat-val mono" id="st-req">-</div></div>
-		<div class="stat"><div class="stat-label">记录 IP 数</div><div class="stat-val mono" id="st-ips">-</div></div>
-		<div class="stat"><div class="stat-label">拦截 / 限流次数</div><div class="stat-val mono" id="st-blk">-</div></div>
-		<div class="stat"><div class="stat-label">缓存条目</div><div class="stat-val mono" id="st-cache">-</div></div>
-	</section>
-
-	<div class="tabs">
-		<button class="tab active" data-tab="ips">IP 与限流</button>
-		<button class="tab" data-tab="cache">缓存管理</button>
+<!-- IP Detail Slide-over Drawer -->
+<div class="drawer-mask" id="drawer-mask"></div>
+<aside class="drawer" id="ip-drawer">
+	<div class="drawer-hd">
+		<div>
+			<div class="mono" style="font-size:14px;font-weight:600" id="dr-ip">-</div>
+			<div style="font-size:12px;color:var(--a-muted)" id="dr-sub">访问资源明细</div>
+		</div>
+		<button class="abtn abtn-xs" id="dr-close">关闭</button>
 	</div>
+	<div class="drawer-bd">
+		<div style="display:flex;gap:6px;flex-wrap:wrap" id="dr-actions"></div>
+		<div style="font-size:12px;font-weight:600;color:var(--a-muted)">该 IP 的最近访问记录</div>
+		<div id="dr-logs" style="display:flex;flex-direction:column;gap:8px"></div>
+	</div>
+</aside>
 
-	<section id="panel-ips">
-		<div class="card">
-			<div class="card-row" style="justify-content:space-between">
-				<div class="card-row">
-					<span class="card-label">限流策略</span>
-					<input id="cfg-limit" type="number" min="0" max="10000" class="input input-sm mono" style="width:82px" value="20">
-					<span style="font-size:12px;color:var(--text-muted)">次 /</span>
-					<input id="cfg-window" type="number" min="10" max="3600" class="input input-sm mono" style="width:74px" value="60">
-					<span style="font-size:12px;color:var(--text-muted)">秒 (0 为关闭)</span>
-					<button class="btn btn-sm btn-primary" id="save-cfg-btn">保存</button>
-				</div>
-				<div class="card-row">
-					<input id="manual-ip" class="input input-sm mono" style="width:160px" placeholder="手动添加 IP">
-					<button class="btn btn-sm btn-danger" id="manual-ban-btn">封禁</button>
-					<button class="btn btn-sm" id="manual-wl-btn">加白名单</button>
-				</div>
-			</div>
+<!-- Custom Confirm Modal -->
+<div class="modal-mask" id="modal-mask">
+	<div class="modal-box">
+		<div class="modal-title" id="modal-title">确认操作</div>
+		<div class="modal-desc" id="modal-desc"></div>
+		<div class="modal-acts">
+			<button class="abtn" id="modal-cancel">取消</button>
+			<button class="abtn abtn-danger" id="modal-ok">确认</button>
 		</div>
+	</div>
+</div>
 
-		<div class="toolbar">
-			<div class="toolbar-group">
-				<input id="ip-search" class="input input-sm" style="width:220px" placeholder="搜索 IP / 路径 / 地区">
-				<select id="ip-filter" class="input">
-					<option value="all">全部状态</option>
-					<option value="limited">已触发限流</option>
-					<option value="banned">已封禁</option>
-					<option value="whitelist">白名单</option>
-				</select>
-			</div>
-			<div class="toolbar-group">
-				<button class="btn btn-sm" id="clear-ips-btn">清空普通 IP 记录</button>
-			</div>
-		</div>
-
-		<div class="table-wrap">
-			<table>
-				<thead>
-					<tr>
-						<th>IP (CF-Connecting-IP)</th>
-						<th>地区</th>
-						<th>当前窗口</th>
-						<th>总请求</th>
-						<th>拦截</th>
-						<th>最近路径</th>
-						<th>最近活跃</th>
-						<th>状态</th>
-						<th>操作</th>
-					</tr>
-				</thead>
-				<tbody id="ip-tbody"><tr><td colspan="9" class="empty">加载中...</td></tr></tbody>
-			</table>
-		</div>
-	</section>
-
-	<section id="panel-cache" hidden>
-		<div class="card">
-			<div class="card-row">
-				<span class="card-label">指定删除</span>
-				<input id="del-url-input" class="input input-sm mono" style="flex:1;min-width:240px" placeholder="输入 GitHub URL 或 SHA-256 缓存键">
-				<label class="chk-label"><input type="checkbox" class="del-target" value="kv" checked> KV</label>
-				<label class="chk-label"><input type="checkbox" class="del-target" value="r2" checked> R2</label>
-				<label class="chk-label"><input type="checkbox" class="del-target" value="d1" checked> D1</label>
-				<button class="btn btn-sm btn-danger" id="del-url-btn">删除缓存</button>
-			</div>
-		</div>
-
-		<div class="toolbar">
-			<div class="toolbar-group">
-				<input id="cache-search" class="input input-sm" style="width:220px" placeholder="搜索 URL / Key / 类型">
-				<select id="cache-source" class="input">
-					<option value="auto">自动数据源</option>
-					<option value="d1">仅 D1 索引</option>
-					<option value="kv">仅 KV</option>
-					<option value="r2">仅 R2</option>
-				</select>
-			</div>
-			<div class="toolbar-group">
-				<button class="btn btn-sm btn-danger" id="del-selected-btn" disabled>删除选中</button>
-				<button class="btn btn-sm" id="prune-expired-btn">清理过期</button>
-				<button class="btn btn-sm btn-danger" data-purge="kv">清空 KV</button>
-				<button class="btn btn-sm btn-danger" data-purge="r2">清空 R2</button>
-				<button class="btn btn-sm btn-danger" data-purge="d1">清空 D1</button>
-			</div>
-		</div>
-
-		<div class="table-wrap">
-			<table>
-				<thead>
-					<tr>
-						<th style="width:32px"><input type="checkbox" id="chk-all"></th>
-						<th>URL / Key</th>
-						<th>存储</th>
-						<th>类型</th>
-						<th>大小</th>
-						<th>过期状态</th>
-						<th>操作</th>
-					</tr>
-				</thead>
-				<tbody id="cache-tbody"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody>
-			</table>
-		</div>
-	</section>
-</main>
-
-<div id="toast" class="toast"></div>
+<div class="toast-stack" id="toast-stack"></div>
 
 <script>
 (function() {
 	var $ = function(id) { return document.getElementById(id); };
-	var toast = $('toast'), toastTimer = null;
+	var currentView = 'overview';
 	var currentLimit = 20;
+	var liveTimer = null;
+	var modalCb = null;
 
-	function notify(msg) {
-		toast.textContent = msg;
-		toast.classList.add('show');
-		clearTimeout(toastTimer);
-		toastTimer = setTimeout(function() { toast.classList.remove('show'); }, 2000);
+	function toast(msg, isErr) {
+		var el = document.createElement('div');
+		el.className = 't-item' + (isErr ? ' err' : '');
+		el.innerHTML = '<span class="t-dot"></span><span>' + esc(msg) + '</span>';
+		$('toast-stack').appendChild(el);
+		setTimeout(function() {
+			el.style.opacity = '0';
+			el.style.transform = 'translateX(16px)';
+			el.style.transition = 'all .18s ease';
+			setTimeout(function() { el.remove(); }, 200);
+		}, 2400);
 	}
+
+	function askConfirm(title, desc, cb) {
+		$('modal-title').textContent = title;
+		$('modal-desc').textContent = desc;
+		modalCb = cb;
+		$('modal-mask').classList.add('open');
+	}
+	$('modal-cancel').addEventListener('click', function() { $('modal-mask').classList.remove('open'); modalCb = null; });
+	$('modal-ok').addEventListener('click', function() {
+		$('modal-mask').classList.remove('open');
+		if (modalCb) { var fn = modalCb; modalCb = null; fn(); }
+	});
 
 	function esc(s) {
 		return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -2125,6 +2804,11 @@ tr:hover td { background: var(--surface-subtle); }
 		return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 	}
 
+	function fmtHHMM(ts) {
+		var d = new Date(ts * 1000);
+		return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+	}
+
 	function api(path, opts) {
 		return fetch(path, opts).then(function(r) {
 			if (r.status === 401) { location.reload(); throw new Error('Unauthorized'); }
@@ -2132,188 +2816,361 @@ tr:hover td { background: var(--surface-subtle); }
 		});
 	}
 
+	function switchView(name) {
+		currentView = name;
+		document.querySelectorAll('.nav-item').forEach(function(n) { n.classList.toggle('active', n.getAttribute('data-view') === name); });
+		document.querySelectorAll('.view').forEach(function(v) { v.classList.toggle('active', v.id === 'view-' + name); });
+		var titles = { overview: '运行总览', logs: '访问日志（谁访问了什么资源）', ips: 'IP 与限流控制', cache: '缓存管理 (KV / R2 / D1)' };
+		$('page-title').textContent = titles[name] || 'Console';
+		$('sidebar').classList.remove('open');
+		if (name === 'logs') loadLogs();
+		else if (name === 'ips') loadIps();
+		else if (name === 'cache') loadCache();
+		else loadOverview();
+	}
+
 	function loadOverview() {
 		return api('/admin/api/overview').then(function(d) {
 			if (!d.ok) return;
 			currentLimit = d.rateLimit;
-			$('st-req').textContent = d.stats.totalRequests;
-			$('st-ips').textContent = d.stats.trackedIps;
-			$('st-blk').textContent = d.stats.blockedRequests;
-			$('st-cache').textContent = d.stats.cacheCount;
+			$('sb-host').textContent = d.currentHost || location.host;
+			$('sys-ip').textContent = d.yourIp || '-';
+			$('sys-ip').title = d.yourIp || '';
+			$('sys-pills').innerHTML =
+				'<span class="sp' + (d.bindings.d1 ? ' on' : '') + '">D1</span>' +
+				'<span class="sp' + (d.bindings.kv ? ' on' : '') + '">KV</span>' +
+				'<span class="sp' + (d.bindings.r2 ? ' on' : '') + '">R2</span>';
+			var syncText = { D1: 'D1 强一致', R2: 'R2 强一致', KV: 'KV 独立键', Memory: '仅单节点内存' };
+			$('sys-sync').textContent = syncText[d.ruleStorage] || d.ruleStorage;
+
+			var alertEl = $('storage-alert');
+			if (d.ruleStorage === 'Memory') {
+				alertEl.style.display = 'flex';
+				alertEl.textContent = '当前未绑定 D1 / R2 / KV，封禁和日志仅存于单节点内存，无法跨域名/跨节点同步。建议绑定 D1 或 R2 以实现全局即时封禁。';
+			} else if (d.ruleStorage === 'KV') {
+				alertEl.style.display = 'flex';
+				alertEl.textContent = '当前使用 KV 独立规则键（已避免流量覆盖），但 Cloudflare KV 读取存在最长 60 秒边缘同步延迟；如需跨域名 0 秒即时生效，建议绑定 D1 或 R2。';
+			} else {
+				alertEl.style.display = 'none';
+			}
+
+			$('k-req').textContent = d.stats.totalRequests;
+			$('k-ips').textContent = d.stats.trackedIps;
+			$('k-banned-sub').textContent = '已封禁 ' + d.stats.bannedIps + ' 个 IP';
+			$('k-blk').textContent = d.stats.blockedRequests;
+			$('k-limit-sub').textContent = d.rateLimit ? ('限流: ' + d.rateLimit + ' 次 / ' + d.rateWindow + 's') : '限流已关闭';
+			$('k-cache').textContent = d.stats.cacheCount;
+			$('k-ttl-sub').textContent = '存储缓存 TTL: ' + d.cacheTtl + 's';
+			$('nb-logs').textContent = d.stats.logCount;
+			$('nb-ips').textContent = d.stats.trackedIps;
+			$('nb-cache').textContent = d.stats.cacheCount;
 			$('cfg-limit').value = d.rateLimit;
 			$('cfg-window').value = d.rateWindow;
-			$('mem-notice').style.display = d.storageMode === 'Memory' ? 'block' : 'none';
-			$('your-ip-pill').textContent = d.yourIp ? ('IP: ' + d.yourIp) : '';
-			$('binding-pills').innerHTML =
-				'<span class="pill' + (d.bindings.d1 ? ' on' : '') + '">D1</span>' +
-				'<span class="pill' + (d.bindings.kv ? ' on' : '') + '">KV</span>' +
-				'<span class="pill' + (d.bindings.r2 ? ' on' : '') + '">R2</span>';
+
+			// Render chart
+			var maxVal = 1;
+			d.chart.forEach(function(b) { if (b.ok + b.blocked > maxVal) maxVal = b.ok + b.blocked; });
+			$('chart-box').innerHTML = d.chart.map(function(b) {
+				var okH = Math.round((b.ok / maxVal) * 126);
+				var blkH = Math.round((b.blocked / maxVal) * 126);
+				var tip = fmtHHMM(b.start) + '-' + fmtHHMM(b.end) + ' | 正常 ' + b.ok + ' / 拦截 ' + b.blocked;
+				return '<div class="bar-col" title="' + esc(tip) + '">'
+					+ '<div class="bar-stack">'
+					+ (blkH ? '<div class="bar-seg bar-blk" style="height:' + Math.max(4, blkH) + 'px"></div>' : '')
+					+ (okH ? '<div class="bar-seg bar-ok" style="height:' + Math.max(4, okH) + 'px"></div>' : '')
+					+ (!okH && !blkH ? '<div class="bar-seg" style="height:3px;background:var(--a-border)"></div>' : '')
+					+ '</div><span class="bar-lbl mono">' + fmtHHMM(b.end) + '</span></div>';
+			}).join('');
+
+			// Top resources
+			$('top-res-list').innerHTML = d.topResources.length
+				? d.topResources.map(function(r) {
+					return '<div class="rank-item"><div class="rank-left"><span class="badge b-blue">' + esc(r.type) + '</span><span class="rank-name mono" title="' + esc(r.target) + '">' + esc(r.target) + '</span></div><span class="rank-val mono">' + r.count + ' 次</span></div>';
+				}).join('')
+				: '<div class="empty-cell">暂无访问记录</div>';
+
+			// Top IPs
+			$('top-ip-list').innerHTML = d.topIps.length
+				? d.topIps.map(function(it) {
+					var st = it.status === 'banned' ? '<span class="badge b-danger">封禁</span>' : (it.status === 'whitelist' ? '<span class="badge b-ok">白名单</span>' : '<span class="badge">正常</span>');
+					return '<div class="rank-item"><div class="rank-left"><span class="cell-ip mono" data-inspect-ip="' + esc(it.ip) + '">' + esc(it.ip) + '</span>' + (it.country ? '<span class="badge">' + esc(it.country) + '</span>' : '') + st + '</div><span class="rank-val mono">请求 ' + it.totalRequests + ' · 拦截 ' + it.blockedRequests + '</span></div>';
+				}).join('')
+				: '<div class="empty-cell">暂无 IP 记录</div>';
+		});
+	}
+
+	function statusBadge(code) {
+		if (code === 403) return '<span class="badge b-danger mono">403 封禁</span>';
+		if (code === 429) return '<span class="badge b-warn mono">429 限流</span>';
+		if (code >= 200 && code < 300) return '<span class="badge b-ok mono">' + code + '</span>';
+		return '<span class="badge mono">' + code + '</span>';
+	}
+
+	function loadLogs() {
+		var qs = new URLSearchParams({
+			q: $('log-q').value.trim(),
+			host: $('log-host').value,
+			type: $('log-type').value,
+			status: $('log-status').value,
+			limit: '150'
+		});
+		return api('/admin/api/logs?' + qs.toString()).then(function(d) {
+			if (!d.ok) return;
+			// Populate host dropdown once/incrementally
+			var sel = $('log-host'), cur = sel.value;
+			if (d.hosts && d.hosts.length) {
+				var opts = '<option value="all">全部域名</option>' + d.hosts.map(function(h) {
+					return '<option value="' + esc(h) + '"' + (cur === h ? ' selected' : '') + '>' + esc(h) + '</option>';
+				}).join('');
+				sel.innerHTML = opts;
+			}
+			var tb = $('log-tbody');
+			if (!d.items.length) {
+				tb.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无符合条件的访问日志</td></tr>';
+				return;
+			}
+			tb.innerHTML = d.items.map(function(it) {
+				var resDisplay = it.target || it.path || '/';
+				return '<tr>'
+					+ '<td class="mono" style="color:var(--a-muted)">' + fmtTime(it.ts) + '</td>'
+					+ '<td><span class="cell-ip mono" data-inspect-ip="' + esc(it.ip) + '">' + esc(it.ip) + '</span>' + (it.country ? ' <span class="badge">' + esc(it.country) + '</span>' : '') + '</td>'
+					+ '<td><span class="badge mono">' + esc(it.host || '-') + '</span></td>'
+					+ '<td class="mono" style="color:var(--a-text-2)">' + esc(it.ua || '-') + '</td>'
+					+ '<td><span class="badge b-blue">' + esc(it.type || 'Page') + '</span></td>'
+					+ '<td><span class="cell-url mono" title="' + esc(resDisplay) + '">' + esc(resDisplay) + '</span></td>'
+					+ '<td>' + statusBadge(it.status) + '</td>'
+					+ '<td class="mono" style="color:var(--a-muted)">' + esc(it.cache || '-') + '</td>'
+					+ '<td><div class="acts">'
+					+ '<button class="abtn abtn-xs" data-inspect-ip="' + esc(it.ip) + '">明细</button>'
+					+ '<button class="abtn abtn-xs abtn-danger" data-ip-act="ban" data-ip="' + esc(it.ip) + '">封禁</button>'
+					+ '</div></td></tr>';
+			}).join('');
 		});
 	}
 
 	function loadIps() {
-		var q = encodeURIComponent($('ip-search').value.trim());
-		var st = encodeURIComponent($('ip-filter').value);
-		return api('/admin/api/ips?q=' + q + '&status=' + st).then(function(d) {
+		var qs = new URLSearchParams({ q: $('ip-q').value.trim(), status: $('ip-status').value });
+		return api('/admin/api/ips?' + qs.toString()).then(function(d) {
 			var tb = $('ip-tbody');
 			if (!d.ok || !d.items.length) {
-				tb.innerHTML = '<tr><td colspan="9" class="empty">暂无 IP 记录</td></tr>';
+				tb.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无 IP 记录</td></tr>';
 				return;
 			}
 			currentLimit = d.rateLimit;
 			tb.innerHTML = d.items.map(function(item) {
 				var stBadge = item.status === 'banned'
-					? '<span class="tag tag-banned">封禁</span>'
+					? '<span class="badge b-danger">已封禁</span>'
 					: item.status === 'whitelist'
-						? '<span class="tag tag-whitelist">白名单</span>'
+						? '<span class="badge b-ok">白名单</span>'
 						: item.isLimited
-							? '<span class="tag tag-limited">限流中</span>'
-							: '<span class="tag tag-normal">正常</span>';
+							? '<span class="badge b-warn">限流中</span>'
+							: '<span class="badge">正常</span>';
 				var toggleBtn = item.status === 'banned'
-					? '<button class="btn btn-sm" data-ip-act="unban" data-ip="' + esc(item.ip) + '">解封</button>'
-					: '<button class="btn btn-sm btn-danger" data-ip-act="ban" data-ip="' + esc(item.ip) + '">封禁</button>';
+					? '<button class="abtn abtn-xs abtn-ok" data-ip-act="unban" data-ip="' + esc(item.ip) + '">解封</button>'
+					: '<button class="abtn abtn-xs abtn-danger" data-ip-act="ban" data-ip="' + esc(item.ip) + '">封禁</button>';
 				var wlBtn = item.status === 'whitelist'
-					? '<button class="btn btn-sm" data-ip-act="unban" data-ip="' + esc(item.ip) + '">移出白名单</button>'
-					: '<button class="btn btn-sm" data-ip-act="whitelist" data-ip="' + esc(item.ip) + '">白名单</button>';
+					? '<button class="abtn abtn-xs" data-ip-act="unban" data-ip="' + esc(item.ip) + '">移出白名单</button>'
+					: '<button class="abtn abtn-xs" data-ip-act="whitelist" data-ip="' + esc(item.ip) + '">白名单</button>';
 				return '<tr>'
-					+ '<td class="mono">' + esc(item.ip) + '</td>'
+					+ '<td><span class="cell-ip mono" data-inspect-ip="' + esc(item.ip) + '">' + esc(item.ip) + '</span></td>'
 					+ '<td class="mono">' + esc(item.country || '-') + '</td>'
+					+ '<td><span class="badge mono">' + esc(item.lastHost || '-') + '</span></td>'
 					+ '<td class="mono">' + item.windowCount + ' / ' + (currentLimit || '∞') + '</td>'
 					+ '<td class="mono">' + item.totalRequests + '</td>'
 					+ '<td class="mono">' + item.blockedRequests + '</td>'
-					+ '<td><span class="trunc mono" title="' + esc(item.lastPath) + '">' + esc(item.lastPath || '-') + '</span></td>'
-					+ '<td class="mono">' + fmtTime(item.lastSeen) + '</td>'
+					+ '<td class="mono" style="color:var(--a-muted)">' + fmtTime(item.lastSeen) + '</td>'
 					+ '<td>' + stBadge + '</td>'
-					+ '<td><div class="actions">' + toggleBtn + wlBtn
-					+ '<button class="btn btn-sm" data-ip-act="reset" data-ip="' + esc(item.ip) + '">重置</button>'
-					+ '<button class="btn btn-sm" data-ip-act="delete" data-ip="' + esc(item.ip) + '">删除</button>'
+					+ '<td><div class="acts">' + toggleBtn + wlBtn
+					+ '<button class="abtn abtn-xs" data-ip-act="reset" data-ip="' + esc(item.ip) + '">重置</button>'
+					+ '<button class="abtn abtn-xs" data-ip-act="delete" data-ip="' + esc(item.ip) + '">删除</button>'
 					+ '</div></td></tr>';
 			}).join('');
 		});
 	}
 
 	function loadCache() {
-		var q = encodeURIComponent($('cache-search').value.trim());
-		var src = encodeURIComponent($('cache-source').value);
+		var qs = new URLSearchParams({ source: $('cache-source').value, q: $('cache-q').value.trim() });
 		$('chk-all').checked = false;
 		$('del-selected-btn').disabled = true;
-		return api('/admin/api/cache?source=' + src + '&q=' + q).then(function(d) {
+		$('del-selected-btn').textContent = '删除选中';
+		return api('/admin/api/cache?' + qs.toString()).then(function(d) {
 			var tb = $('cache-tbody');
 			if (!d.ok || !d.items.length) {
-				tb.innerHTML = '<tr><td colspan="7" class="empty">暂无缓存条目</td></tr>';
+				tb.innerHTML = '<tr><td colspan="7" class="empty-cell">暂无缓存条目</td></tr>';
 				return;
 			}
 			var now = Math.floor(Date.now() / 1000);
 			tb.innerHTML = d.items.map(function(item) {
-				var expText = item.expired
-					? '<span class="tag tag-banned">已过期</span>'
-					: (item.expiresAt ? '<span class="mono">' + Math.max(0, item.expiresAt - now) + 's</span>' : '-');
+				var exp = item.expired
+					? '<span class="badge b-danger">已过期</span>'
+					: (item.expiresAt ? '<span class="badge b-ok mono">' + Math.max(0, item.expiresAt - now) + 's</span>' : '-');
 				var label = item.url || item.key;
 				return '<tr>'
 					+ '<td><input type="checkbox" class="cache-chk" value="' + esc(item.key) + '"></td>'
-					+ '<td><span class="trunc mono" title="' + esc(label) + '">' + esc(label) + '</span>'
-					+ (item.url ? '<span class="trunc mono" style="font-size:11px;color:var(--text-muted)">' + esc(item.key.slice(0, 16)) + '...</span>' : '')
+					+ '<td><span class="cell-url mono" title="' + esc(label) + '">' + esc(label) + '</span>'
+					+ (item.url ? '<span class="mono" style="font-size:11px;color:var(--a-muted)">' + esc(item.key.slice(0, 18)) + '...</span>' : '')
 					+ '</td>'
-					+ '<td><span class="tag tag-normal mono">' + esc(item.storage) + '</span></td>'
-					+ '<td><span class="trunc mono" style="max-width:140px">' + esc(item.contentType || '-') + '</span></td>'
+					+ '<td><span class="badge b-blue mono">' + esc(item.storage) + '</span></td>'
+					+ '<td class="mono" style="color:var(--a-text-2)">' + esc(item.contentType || '-') + '</td>'
 					+ '<td class="mono">' + fmtSize(item.size) + '</td>'
-					+ '<td>' + expText + '</td>'
-					+ '<td><button class="btn btn-sm btn-danger" data-cache-del="' + esc(item.key) + '">删除</button></td>'
+					+ '<td>' + exp + '</td>'
+					+ '<td><button class="abtn abtn-xs abtn-danger" data-cache-del="' + esc(item.key) + '">删除</button></td>'
 					+ '</tr>';
 			}).join('');
 		});
 	}
 
-	function refreshAll() {
-		loadOverview();
-		loadIps();
-		loadCache();
-	}
-
-	function getSelectedTargets() {
-		var out = [];
-		document.querySelectorAll('.del-target:checked').forEach(function(el) { out.push(el.value); });
-		return out;
-	}
-
-	function updateSelectedBtn() {
-		var count = document.querySelectorAll('.cache-chk:checked').length;
-		$('del-selected-btn').disabled = count === 0;
-		$('del-selected-btn').textContent = count ? ('删除选中 (' + count + ')') : '删除选中';
-	}
-
-	document.querySelectorAll('.tab').forEach(function(t) {
-		t.addEventListener('click', function() {
-			document.querySelectorAll('.tab').forEach(function(x) { x.classList.remove('active'); });
-			t.classList.add('active');
-			var name = t.getAttribute('data-tab');
-			$('panel-ips').hidden = name !== 'ips';
-			$('panel-cache').hidden = name !== 'cache';
+	function openIpDrawer(ip) {
+		$('dr-ip').textContent = ip;
+		$('dr-logs').innerHTML = '<div class="empty-cell">加载该 IP 的访问记录...</div>';
+		$('dr-actions').innerHTML =
+			'<button class="abtn abtn-xs abtn-danger" data-ip-act="ban" data-ip="' + esc(ip) + '">封禁此 IP</button>' +
+			'<button class="abtn abtn-xs abtn-ok" data-ip-act="unban" data-ip="' + esc(ip) + '">解除封禁</button>' +
+			'<button class="abtn abtn-xs" data-ip-act="whitelist" data-ip="' + esc(ip) + '">加入白名单</button>' +
+			'<button class="abtn abtn-xs" data-ip-act="reset" data-ip="' + esc(ip) + '">重置限流</button>';
+		$('drawer-mask').classList.add('open');
+		$('ip-drawer').classList.add('open');
+		api('/admin/api/logs?ip=' + encodeURIComponent(ip) + '&limit=80').then(function(d) {
+			if (!d.ok || !d.items.length) {
+				$('dr-logs').innerHTML = '<div class="empty-cell">暂无该 IP 的详细访问日志</div>';
+				return;
+			}
+			$('dr-sub').textContent = '共记录 ' + d.items.length + ' 条最近访问';
+			$('dr-logs').innerHTML = d.items.map(function(it) {
+				return '<div class="log-card">'
+					+ '<div class="log-card-top">'
+					+ '<div style="display:flex;gap:6px;align-items:center">' + statusBadge(it.status) + '<span class="badge b-blue">' + esc(it.type) + '</span><span class="badge mono">' + esc(it.host) + '</span></div>'
+					+ '<span class="mono" style="color:var(--a-muted)">' + fmtTime(it.ts) + '</span>'
+					+ '</div>'
+					+ '<div class="log-card-url mono">' + esc(it.target || it.path) + '</div>'
+					+ '<div style="font-size:11px;color:var(--a-muted)" class="mono">' + esc(it.method) + ' · ' + esc(it.ua) + (it.cache ? ' · ' + esc(it.cache) : '') + '</div>'
+					+ '</div>';
+			}).join('');
 		});
+	}
+
+	function closeDrawer() {
+		$('drawer-mask').classList.remove('open');
+		$('ip-drawer').classList.remove('open');
+	}
+	$('dr-close').addEventListener('click', closeDrawer);
+	$('drawer-mask').addEventListener('click', closeDrawer);
+
+	function refreshCurrent(showSpin) {
+		if (showSpin) $('ref-ico').classList.add('spin');
+		var p = Promise.all([
+			loadOverview(),
+			currentView === 'logs' ? loadLogs() : Promise.resolve(),
+			currentView === 'ips' ? loadIps() : Promise.resolve(),
+			currentView === 'cache' ? loadCache() : Promise.resolve(),
+		]);
+		p.finally(function() { setTimeout(function() { $('ref-ico').classList.remove('spin'); }, 260); });
+	}
+
+	// Navigation & Controls
+	document.querySelectorAll('.nav-item').forEach(function(btn) {
+		btn.addEventListener('click', function() { switchView(btn.getAttribute('data-view')); });
+	});
+	$('menu-btn').addEventListener('click', function() { $('sidebar').classList.toggle('open'); });
+	$('refresh-btn').addEventListener('click', function() { refreshCurrent(true); toast('数据已刷新'); });
+
+	$('live-btn').addEventListener('click', function() {
+		if (liveTimer) {
+			clearInterval(liveTimer); liveTimer = null;
+			$('live-btn').classList.remove('on');
+			toast('已关闭实时刷新');
+		} else {
+			$('live-btn').classList.add('on');
+			liveTimer = setInterval(function() { refreshCurrent(false); }, 5000);
+			toast('已开启 5 秒实时刷新');
+		}
 	});
 
-	$('refresh-btn').addEventListener('click', function() { refreshAll(); notify('已刷新'); });
 	$('theme-btn').addEventListener('click', function() {
 		var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
 		document.documentElement.setAttribute('data-theme', cur);
-		try { localStorage.setItem('theme', cur); } catch (e) {}
+		try { localStorage.setItem('gh_adm_theme', cur); } catch (e) {}
 	});
+
 	$('logout-btn').addEventListener('click', function() {
 		api('/admin/api/logout', { method: 'POST' }).then(function() { location.reload(); });
 	});
 
 	$('save-cfg-btn').addEventListener('click', function() {
 		api('/admin/api/settings', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ rateLimit: Number($('cfg-limit').value), rateWindow: Number($('cfg-window').value) })
 		}).then(function(d) {
-			if (d.ok) { notify('限流配置已保存'); refreshAll(); }
-			else notify(d.error || '保存失败');
+			if (d.ok) { toast('限流策略已更新'); refreshCurrent(false); }
+			else toast(d.error || '保存失败', true);
 		});
 	});
 
-	function manualIpAction(action) {
-		var ip = $('manual-ip').value.trim();
-		if (!ip) return notify('请输入 IP');
+	function doManualIp(act) {
+		var ip = $('manual-ip').value.trim(), note = $('manual-note').value.trim();
+		if (!ip) return toast('请输入 IP 地址', true);
 		api('/admin/api/ips/action', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ action: action, ip: ip })
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ action: act, ip: ip, note: note })
 		}).then(function(d) {
-			if (d.ok) { $('manual-ip').value = ''; notify('操作成功'); refreshAll(); }
-			else notify(d.error || '操作失败');
+			if (d.ok) { $('manual-ip').value = ''; $('manual-note').value = ''; toast('规则已生效'); refreshCurrent(false); }
+			else toast(d.error || '操作失败', true);
 		});
 	}
-	$('manual-ban-btn').addEventListener('click', function() { manualIpAction('ban'); });
-	$('manual-wl-btn').addEventListener('click', function() { manualIpAction('whitelist'); });
+	$('manual-ban-btn').addEventListener('click', function() { doManualIp('ban'); });
+	$('manual-wl-btn').addEventListener('click', function() { doManualIp('whitelist'); });
+
 	$('clear-ips-btn').addEventListener('click', function() {
-		if (!confirm('确认清空所有普通 IP 记录？(封禁与白名单记录会保留)')) return;
-		api('/admin/api/ips/action', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ action: 'clear_all' })
-		}).then(function() { notify('已清空'); refreshAll(); });
+		askConfirm('清理普通 IP 统计', '确认清空所有普通 IP 的访问统计？已封禁和白名单规则会保留。', function() {
+			api('/admin/api/ips/action', {
+				method: 'POST', headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ action: 'clear_all' })
+			}).then(function() { toast('已清理'); refreshCurrent(false); });
+		});
 	});
 
-	$('ip-search').addEventListener('input', loadIps);
-	$('ip-filter').addEventListener('change', loadIps);
-	$('cache-search').addEventListener('input', loadCache);
+	$('clear-logs-btn').addEventListener('click', function() {
+		askConfirm('清空访问日志', '确认清空全部历史访问明细日志？此操作不可恢复。', function() {
+			api('/admin/api/logs/clear', { method: 'POST' }).then(function() { toast('日志已清空'); refreshCurrent(false); });
+		});
+	});
+
+	$('log-q').addEventListener('input', loadLogs);
+	$('log-host').addEventListener('change', loadLogs);
+	$('log-type').addEventListener('change', loadLogs);
+	$('log-status').addEventListener('change', loadLogs);
+	$('ip-q').addEventListener('input', loadIps);
+	$('ip-status').addEventListener('change', loadIps);
+	$('cache-q').addEventListener('input', loadCache);
 	$('cache-source').addEventListener('change', loadCache);
 
 	$('del-url-btn').addEventListener('click', function() {
 		var url = $('del-url-input').value.trim();
-		var targets = getSelectedTargets();
-		if (!url) return notify('请输入 URL 或 Key');
-		if (!targets.length) return notify('请至少选择一个存储目标');
+		var targets = [];
+		document.querySelectorAll('.del-target:checked').forEach(function(el) { targets.push(el.value); });
+		if (!url) return toast('请输入 URL 或 Key', true);
+		if (!targets.length) return toast('请至少选择一个存储目标', true);
 		api('/admin/api/cache/delete', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ mode: 'url', url: url, targets: targets })
 		}).then(function(d) {
-			if (d.ok) { $('del-url-input').value = ''; notify('已删除指定缓存'); refreshAll(); }
-			else notify(d.error || '删除失败');
+			if (d.ok) { $('del-url-input').value = ''; toast('指定缓存已删除'); refreshCurrent(false); }
+			else toast(d.error || '删除失败', true);
 		});
+	});
+
+	function updateSelBtn() {
+		var n = document.querySelectorAll('.cache-chk:checked').length;
+		$('del-selected-btn').disabled = n === 0;
+		$('del-selected-btn').textContent = n ? ('删除选中 (' + n + ')') : '删除选中';
+	}
+	$('chk-all').addEventListener('change', function() {
+		var c = $('chk-all').checked;
+		document.querySelectorAll('.cache-chk').forEach(function(el) { el.checked = c; });
+		updateSelBtn();
+	});
+	document.addEventListener('change', function(e) {
+		if (e.target && e.target.classList && e.target.classList.contains('cache-chk')) updateSelBtn();
 	});
 
 	$('del-selected-btn').addEventListener('click', function() {
@@ -2321,72 +3178,70 @@ tr:hover td { background: var(--surface-subtle); }
 		document.querySelectorAll('.cache-chk:checked').forEach(function(el) { keys.push(el.value); });
 		if (!keys.length) return;
 		api('/admin/api/cache/delete', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ mode: 'keys', keys: keys, targets: ['kv', 'r2', 'd1'] })
-		}).then(function() { notify('已删除 ' + keys.length + ' 项缓存'); refreshAll(); });
+		}).then(function() { toast('已删除 ' + keys.length + ' 项缓存'); refreshCurrent(false); });
 	});
 
 	$('prune-expired-btn').addEventListener('click', function() {
 		api('/admin/api/cache/delete', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ mode: 'expired', targets: ['kv', 'r2', 'd1'] })
-		}).then(function(d) { notify('已清理 ' + (d.count || 0) + ' 条过期缓存'); refreshAll(); });
-	});
-
-	$('chk-all').addEventListener('change', function() {
-		var checked = $('chk-all').checked;
-		document.querySelectorAll('.cache-chk').forEach(function(el) { el.checked = checked; });
-		updateSelectedBtn();
-	});
-
-	document.addEventListener('change', function(e) {
-		if (e.target && e.target.classList && e.target.classList.contains('cache-chk')) updateSelectedBtn();
+		}).then(function(d) { toast('已清理 ' + (d.count || 0) + ' 条过期缓存'); refreshCurrent(false); });
 	});
 
 	document.addEventListener('click', function(e) {
+		var gotoBtn = e.target.closest('[data-goto]');
+		if (gotoBtn) { switchView(gotoBtn.getAttribute('data-goto')); return; }
+
+		var inspectEl = e.target.closest('[data-inspect-ip]');
+		if (inspectEl) { openIpDrawer(inspectEl.getAttribute('data-inspect-ip')); return; }
+
 		var ipBtn = e.target.closest('[data-ip-act]');
 		if (ipBtn) {
-			var act = ipBtn.getAttribute('data-ip-act');
-			var ip = ipBtn.getAttribute('data-ip');
+			var act = ipBtn.getAttribute('data-ip-act'), ip = ipBtn.getAttribute('data-ip');
 			api('/admin/api/ips/action', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				method: 'POST', headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ action: act, ip: ip })
-			}).then(function() { notify('操作已生效'); refreshAll(); });
+			}).then(function(d) {
+				if (d.ok) { toast('操作已生效'); refreshCurrent(false); }
+				else toast(d.error || '操作失败', true);
+			});
 			return;
 		}
+
 		var cacheBtn = e.target.closest('[data-cache-del]');
 		if (cacheBtn) {
 			var key = cacheBtn.getAttribute('data-cache-del');
 			api('/admin/api/cache/delete', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				method: 'POST', headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ mode: 'keys', keys: [key], targets: ['kv', 'r2', 'd1'] })
-			}).then(function() { notify('已删除缓存'); refreshAll(); });
+			}).then(function() { toast('缓存已删除'); refreshCurrent(false); });
 			return;
 		}
+
 		var purgeBtn = e.target.closest('[data-purge]');
 		if (purgeBtn) {
 			var target = purgeBtn.getAttribute('data-purge');
-			if (!confirm('确认清空 ' + target.toUpperCase() + ' 中的全部缓存？')) return;
-			api('/admin/api/cache/delete', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ mode: 'purge', targets: [target] })
-			}).then(function() { notify('已清空 ' + target.toUpperCase() + ' 缓存'); refreshAll(); });
+			askConfirm('清空 ' + target.toUpperCase() + ' 缓存', '确认清空 ' + target.toUpperCase() + ' 中的全部文件缓存？IP 规则与配置不受影响。', function() {
+				api('/admin/api/cache/delete', {
+					method: 'POST', headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ mode: 'purge', targets: [target] })
+				}).then(function() { toast('已清空 ' + target.toUpperCase() + ' 缓存'); refreshCurrent(false); });
+			});
 		}
 	});
 
-	refreshAll();
+	loadOverview();
 })();
 </script>
 </body>
 </html>`;
 }
 
-// ---------- Entrypoint ----------
+// ============================================================
+//  WORKER ENTRYPOINT
+// ============================================================
 
 export default {
 	async fetch(request, env, ctx) {
@@ -2394,12 +3249,10 @@ export default {
 		const safeEnv = env || {};
 		const safeCtx = ctx || { waitUntil: () => {} };
 
-		// HTTP -> HTTPS redirect
 		if (url.protocol === 'http:') {
 			return Response.redirect('https://' + url.host + url.pathname + url.search, 301);
 		}
 
-		// CORS preflight
 		if (request.method === 'OPTIONS') {
 			return new Response(null, {
 				status: 204,
@@ -2414,12 +3267,12 @@ export default {
 
 		const pathname = url.pathname;
 
-		// Hidden Admin Panel (/admin & /admin/api/*)
+		// Standalone hidden Admin Panel
 		if (pathname === '/admin' || pathname.startsWith('/admin/')) {
 			return handleAdmin(request, url, safeEnv);
 		}
 
-		// Lightweight static routes (not rate-limited)
+		// Lightweight static routes
 		if (pathname === '/favicon.ico') {
 			const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#18181b"/><path d="M10 16h12M17 11l5 5-5 5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 			return new Response(svg, { status: 200, headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' } });
@@ -2431,13 +3284,38 @@ export default {
 			return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain;charset=utf-8', 'Cache-Control': 'no-store' } });
 		}
 
-		// IP recording, ban enforcement, and rate limiting (CF-Connecting-IP, default 20 req / min)
-		const rateInfo = await checkAndRecordIp(request, safeEnv, safeCtx, pathname + url.search);
+		const ip = getClientIp(request);
+		const country = getClientCountry(request);
+		const ua = parseShortUa(request.headers.get('User-Agent'));
+		const isHome = pathname === '/' || pathname === '/index.html';
+		const targetUrlStr = isHome ? '/' : resolveTargetUrl(pathname.slice(1), url.search);
+		const resType = classifyResource(pathname, targetUrlStr);
+
+		const logEvent = (status, cache = '') => {
+			safeCtx.waitUntil(recordAccessLog(safeEnv, {
+				ts: Math.floor(Date.now() / 1000),
+				ip,
+				country,
+				host: url.host,
+				method: request.method,
+				path: (pathname + url.search).slice(0, 240),
+				target: targetUrlStr.slice(0, 300),
+				type: resType,
+				status,
+				cache,
+				ua,
+			}));
+		};
+
+		// IP Ban & Rate Limit Enforcement (Cross-Domain)
+		const rateInfo = await checkAndRecordIp(request, safeEnv, safeCtx, pathname + url.search, url.host);
 		if (!rateInfo.allowed) {
 			if (rateInfo.status === 403) {
+				logEvent(403, 'BANNED');
 				return renderErrorPage(403, 'Access Denied', 'Your IP address has been restricted.', '', request);
 			}
 			const retryAfter = rateInfo.retryAfter || 60;
+			logEvent(429, 'RATE-LIMIT');
 			return renderErrorPage(
 				429,
 				'Too Many Requests',
@@ -2452,20 +3330,21 @@ export default {
 			);
 		}
 
-		// Public homepage
-		if (pathname === '/' || pathname === '/index.html') {
+		if (isHome) {
+			logEvent(200, 'PAGE');
 			return new Response(renderHomePage(url.host), {
 				status: 200,
 				headers: { 'Content-Type': 'text/html;charset=utf-8', 'Cache-Control': 'no-store' },
 			});
 		}
 
-		// Proxy routes
 		if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
+			logEvent(405, '');
 			return renderErrorPage(405, 'Method Not Allowed', 'Only GET, HEAD, and POST requests are supported.', '', request);
 		}
 
-		const targetUrlStr = resolveTargetUrl(pathname.slice(1), url.search);
-		return proxyRequest(request, targetUrlStr, url.host, safeEnv, safeCtx, rateInfo);
+		const resp = await proxyRequest(request, targetUrlStr, url.host, safeEnv, safeCtx, rateInfo);
+		logEvent(resp.status, resp.headers.get('X-Cache') || 'MISS');
+		return resp;
 	},
 };
